@@ -3329,6 +3329,12 @@ class SessionService : Service() {
             if (!foreground && closed) service.post { service.stopWhenIdle() }
         }
 
+        /** Returning interaction to a visible game can recover audio without an onStart/onStop. */
+        fun recoverGameAudioFocus() {
+            val service = running ?: return
+            service.post { service.game.recoverAudioFocus() }
+        }
+
         /**
          * The player closed the app after its screens went away: swiped away from the recent apps
          * (the activity ends, or the task goes). With nothing running, the session ends at once.

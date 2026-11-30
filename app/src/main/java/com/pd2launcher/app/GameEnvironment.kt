@@ -100,6 +100,11 @@ class GameEnvironment(
         audio?.setBackground(inBackground, soundInBackground, gameRunning)
     }
 
+    /** The player returned to the game's window, which may have stayed visible on another display. */
+    fun recoverAudioFocus() {
+        audio?.recoverFocus()
+    }
+
     /** Whether the X screen is up: Play and Install need it; a lone relay does not count. */
     val running: Boolean get() = xvfb != null
 

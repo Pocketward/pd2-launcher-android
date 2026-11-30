@@ -46,24 +46,6 @@ object GameAudioFormat {
     }
 }
 
-/** When the game's sound is silent: always muted, never paused, so the ring keeps draining. */
-object GameAudioMute {
-    /** Muted while another app holds audio focus, or while the app is in the background with "Sound in background" off. */
-    fun muted(focusLost: Boolean, inBackground: Boolean, soundInBackground: Boolean): Boolean =
-        focusLost || (inBackground && !soundInBackground)
-}
-
-/**
- * When the game's sound asks for audio focus: only while the Game client runs (an install's
- * Wine never pauses the player's music), with the app in the foreground, and not already held.
- * A focus lost for good is asked for again the next time the app comes back to the foreground.
- */
-object GameAudioFocus {
-    /** [lostForGood]: lost (or refused) since the app last came to the foreground. */
-    fun request(gameRunning: Boolean, inBackground: Boolean, held: Boolean, lostForGood: Boolean): Boolean =
-        gameRunning && !inBackground && !held && !lostForGood
-}
-
 /** The native player of the game's sound (libgameaudio.so, game_audio.c). */
 object GameSound {
     init {
@@ -103,73 +85,52 @@ class GameAudio(
         .build()
     // Audio focus: guarded by this object; the focus listener runs on the main thread.
     private var focus: AudioFocusRequest? = null
-    @Volatile private var focusLost = false
-    private var focusLostForGood = false
-    @Volatile private var inBackground = false
-    @Volatile private var soundInBackground = true
-    @Volatile private var gameRunning = false
+    private val focusState = GameAudioFocus(
+        acquire = {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attributes)
+                .setOnAudioFocusChangeListener(::onFocusChange)
+                .build()
+            val granted = audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (granted) focus = request
+            log("audio: focus ${if (granted) "granted" else "not granted"}")
+            granted
+        },
+        release = {
+            focus?.let { audioManager.abandonAudioFocusRequest(it) }
+            focus = null
+        },
+    )
 
     /** Under the lock: [stop] clears [handle] under it too, so the player is never used once freed. */
-    @Synchronized
     private fun applyVolume() {
         val h = handle
-        if (h != 0L) GameSound.nativeSetMuted(h, GameAudioMute.muted(focusLost, inBackground, soundInBackground))
+        if (h != 0L) GameSound.nativeSetMuted(h, focusState.muted)
     }
 
-    /**
-     * The app went to ([inBackground]) or came back from the background; [soundInBackground] is
-     * the Launcher setting; [gameRunning]: the Game client runs, so the sound holds audio focus.
-     */
+    @Synchronized
     fun setBackground(inBackground: Boolean, soundInBackground: Boolean, gameRunning: Boolean) {
-        // Back in the foreground: a focus lost for good is asked for again.
-        if (this.inBackground && !inBackground) synchronized(this) { focusLostForGood = false }
-        this.inBackground = inBackground
-        this.soundInBackground = soundInBackground
-        this.gameRunning = gameRunning
-        updateFocus()
+        focusState.setBackground(inBackground, soundInBackground, gameRunning)
         applyVolume()
     }
 
-    /** Asks for audio focus while the game runs in the foreground; gives it back once the game ended. */
+    /** Reacquires audio focus when the player returns to an already visible game. */
     @Synchronized
-    private fun updateFocus() {
-        if (handle == 0L) return
-        if (!gameRunning) {
-            abandonFocus()
-            focusLost = false
-            focusLostForGood = false
-            return
-        }
-        if (!GameAudioFocus.request(gameRunning, inBackground, held = focus != null, focusLostForGood)) return
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attributes)
-            .setOnAudioFocusChangeListener(::onFocusChange)
-            .build()
-        val granted = audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        // Not granted (a call, say): muted, and asked again when the app next comes to the foreground.
-        if (granted) focus = request
-        focusLost = !granted
-        focusLostForGood = !granted
-        log("audio: focus ${if (granted) "granted" else "not granted"}")
+    fun recoverFocus() {
+        if (focusState.recover()) applyVolume()
     }
 
-    /** Muted, not paused, while another app has focus: the ring keeps draining. */
     private fun onFocusChange(change: Int) {
         synchronized(this) {
-            focusLost = change != AudioManager.AUDIOFOCUS_GAIN
-            // Lost for good: no gain follows, so it is asked for again on the next foreground.
-            if (change == AudioManager.AUDIOFOCUS_LOSS) {
-                abandonFocus()
-                focusLostForGood = true
+            val state = when (change) {
+                AudioManager.AUDIOFOCUS_GAIN -> GameAudioFocus.Change.GAINED
+                AudioManager.AUDIOFOCUS_LOSS -> GameAudioFocus.Change.LOST
+                else -> GameAudioFocus.Change.TRANSIENT_LOSS
             }
+            focusState.changed(state)
+            applyVolume()
+            log("audio: focus ${state.name.lowercase()}")
         }
-        applyVolume()
-    }
-
-    @Synchronized
-    private fun abandonFocus() {
-        focus?.let { audioManager.abandonAudioFocusRequest(it) }
-        focus = null
     }
 
     /**
@@ -201,9 +162,11 @@ class GameAudio(
             log("audio: no ALSA configuration (${e.message}): the game is silent")
             return
         }
-        synchronized(this) { handle = h }
-        updateFocus()
-        applyVolume()
+        synchronized(this) {
+            handle = h
+            focusState.start()
+            applyVolume()
+        }
         stats = Thread({ report(h) }, "pd2-audio-stats").apply {
             isDaemon = true
             start()
@@ -239,7 +202,7 @@ class GameAudio(
         if (h == 0L) return
         synchronized(this) {
             handle = 0L
-            abandonFocus()
+            focusState.stop()
         }
         // The statistics thread ends before the player goes: it must not read a freed player.
         stats?.interrupt()
