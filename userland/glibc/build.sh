@@ -137,7 +137,16 @@ echo "== install"
 make install install_root=/build/stage > /build/install.log 2>&1 || { tail -n 60 /build/install.log; exit 1; }
 rm -rf /out/install
 mv "/build/stage$U" /out/install
-mkdir -p /out/install/etc
+mkdir -p /out/install/etc /out/install/usr/lib/locale
+# Locale data is architecture-independent apart from byte order. The pinned base
+# image's localedef is the same Debian glibc version as the source above.
+# C.UTF-8 lets Wine address non-ASCII Unix filenames; zh_CN.UTF-8 also supplies
+# the Simplified Chinese locale used by Windows programs requiring code page 936.
+for locale in C zh_CN; do
+    I18NPATH=/build/glibc/localedata localedef --no-archive --little-endian \
+        -i "$locale" -f /build/glibc/localedata/charmaps/UTF-8 \
+        "/out/install/usr/lib/locale/$locale.utf8"
+done
 # The syscall numbers the tests map the Android lists onto.
 cp /build/glibc/sysdeps/unix/sysv/linux/aarch64/arch-syscall.h /out/arch-syscall.h
 
