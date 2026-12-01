@@ -591,7 +591,7 @@ class PlayDestinations(
  * [update]: Project Diablo 2's Available update ([Play.update]): the main button then reads Update
  * (Check files when only the client differs) and sends [onCommand]'s commands (Stop while it runs,
  * Resume, Try again); where "Ready to play" goes, its figure while it runs and a red banner once it
- * failed (with Share logs and Save logs under the check's); "Play without updating" ([onPlay]), a
+ * failed (with Save logs under the check's); "Play without updating" ([onPlay]), a
  * smaller button in the main button's teal, directly under it while the update does not run, never
  * beside Check files. It moves what is under it down (the tools, the facts line); the main button
  * stays where it is while everything fits.
@@ -638,9 +638,11 @@ fun PlayScreen(
     gameProgram: String = LauncherSettings.DEFAULT_GAME_PROGRAM,
     /** The program the official PD2 launcher button opens ([LauncherSettings.launcherProgram]): the small line inside it. */
     launcherProgram: String = LauncherSettings.DEFAULT_LAUNCHER_PROGRAM,
+    /** A question over Play holds the focus ([ImportCheckQuestion]): Play does not take it; it takes it again as the question closes. */
+    covered: Boolean = false,
 ) {
     val focus = remember { FocusRequester() }
-    InitialFocus(focus, waiting == null)
+    if (!covered) InitialFocus(focus, waiting == null)
     val phone = LocalFormFactor.current == FormFactor.PHONE
     val width = if (phone) 280.dp else 300.dp
     // The update's figure and banner: the buttons' width on a phone, which has height to spare;
@@ -672,7 +674,7 @@ fun PlayScreen(
                         } else if (failure != null && waiting == null) {
                             Banner(stringResource(failure), Palette.Red, wide)
                             // The check's failure: its logs, for a report.
-                            if (update.client) ShareLogsLink(Modifier.padding(top = 4.dp))
+                            if (update.client) SaveLogsLink(Modifier.padding(top = 4.dp))
                         } else {
                             val headline = when (update.state) {
                                 Play.UpdateState.OFFERED ->
@@ -794,12 +796,13 @@ fun NewVersionQuestion(onUpdate: () -> Unit, onCancel: () -> Unit) {
     val focus = remember { FocusRequester() }
     InitialFocus(focus)
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.55f)).clickable(remember { MutableInteractionSource() }, null) {})
+        Box(Modifier.matchParentSize().dim())
         Column(
             (if (phone) Modifier.align(Alignment.BottomCenter).fillMaxWidth() else Modifier.align(Alignment.Center).widthIn(max = 460.dp))
                 .windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp)
                 .clip(RowShape).background(Palette.Surface).border(1.dp, Palette.Rule, RowShape)
-                .padding(horizontal = 20.dp, vertical = 18.dp),
+                .padding(horizontal = 20.dp, vertical = 18.dp)
+                .holdsFocus(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(stringResource(R.string.new_version_title), style = Type.Title, color = Palette.Text)

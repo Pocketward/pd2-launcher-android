@@ -172,7 +172,7 @@ data class VulkanDriverReading(val driver: VulkanDriver?, val note: String?) {
 
 /**
  * Reads the phone's own Vulkan driver (libvulkandriverprobe.so, `vulkan_driver_probe.c`). A driver
- * that crashes in the probe would crash the app, and with it Share logs, so a marker file guards
+ * that crashes in the probe would crash the app, and with it Save logs, so a marker file guards
  * the call: it is there before the probe and gone after it. A marker that is there at the start
  * (the last probe did not finish) skips the probe.
  */

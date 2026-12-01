@@ -1111,6 +1111,9 @@ pub(crate) struct UiSnapshot {
     game_folder: Option<GameFolderView>,
     /// The report being saved, or the last one saved, until dismissed.
     report: Option<ReportView>,
+    /// Check game files: running, or its last result until dismissed or
+    /// a job starts.
+    game_file_check: Option<GameFileCheckView>,
     /// The FEX setting, on ARM64 builds only.
     fex_setting: Option<FexSettingView>,
     /// How far the setup got, by the Launcher's record: the page a start
@@ -1266,6 +1269,28 @@ pub(crate) enum ReportView {
     Failed(&'static str),
 }
 
+/// Check game files, as the player sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum GameFileCheckView {
+    Running {
+        done_bytes: u64,
+        total_bytes: u64,
+    },
+    /// `bytes`: what it read. `pd2_checked`: PD2's files were compared with
+    /// its current manifest (else only Diablo II's and Lord of
+    /// Destruction's). `problems`: only the files that are Different or
+    /// Missing.
+    Done {
+        bytes: u64,
+        pd2_checked: bool,
+        checked: u32,
+        good: u32,
+        problems: Vec<crate::game_file_check::CheckedFile>,
+    },
+    /// A stable code.
+    Failed(&'static str),
+}
+
 impl UiSnapshot {
     pub(crate) fn initial() -> Self {
         Self {
@@ -1300,6 +1325,7 @@ impl UiSnapshot {
             downloads: DownloadsView::default(),
             game_folder: None,
             report: None,
+            game_file_check: None,
             fex_setting: None,
             setup_record: SetupRecord::None,
             game_files_open: None,
@@ -1359,6 +1385,15 @@ impl UiSnapshot {
 
     pub(crate) fn report(&self) -> Option<&ReportView> {
         self.report.as_ref()
+    }
+
+    pub(crate) fn with_game_file_check(mut self, check: Option<GameFileCheckView>) -> Self {
+        self.game_file_check = check;
+        self
+    }
+
+    pub(crate) fn game_file_check(&self) -> Option<&GameFileCheckView> {
+        self.game_file_check.as_ref()
     }
 
     pub(crate) fn with_downloads(mut self, downloads: DownloadsView) -> Self {
@@ -4427,6 +4462,7 @@ pub(crate) enum DomainEvent {
     DownloadsChanged(DownloadsView),
     GameFolderChanged(Option<GameFolderView>),
     ReportChanged(Option<ReportView>),
+    GameFileCheckChanged(Option<GameFileCheckView>),
     SetupRecordChanged(SetupRecord),
     GameFilesOpenChanged(Option<FolderOpenView>),
     SavesPutAsideChanged(Option<SavesPutAsideView>),
@@ -4530,6 +4566,7 @@ impl UiReducer {
             DomainEvent::DownloadsChanged(value) => self.snapshot.downloads = value,
             DomainEvent::GameFolderChanged(value) => self.snapshot.game_folder = value,
             DomainEvent::ReportChanged(value) => self.snapshot.report = value,
+            DomainEvent::GameFileCheckChanged(value) => self.snapshot.game_file_check = value,
             DomainEvent::SetupRecordChanged(value) => self.snapshot.setup_record = value,
             DomainEvent::GameFilesOpenChanged(value) => self.snapshot.game_files_open = value,
             DomainEvent::SavesPutAsideChanged(value) => self.snapshot.saves_put_aside = value,
@@ -4728,6 +4765,11 @@ pub(crate) enum Intent {
     /// Open the game folder (Settings → Game files).
     OpenGameFolder,
     DismissReport,
+    /// Compare the game files with the official ones (Repair; it only
+    /// reports).
+    CheckGameFiles,
+    /// Hide the result of Check game files.
+    DismissGameFileCheck,
     /// Show the backup of characters put aside (Play's notice).
     OpenSavesBackup,
     DismissSavesPutAside,
@@ -4810,6 +4852,8 @@ impl Intent {
             Self::RevealReport => "Open the report's folder",
             Self::OpenGameFolder => "Open the game folder",
             Self::DismissReport => "Dismiss the saved report",
+            Self::CheckGameFiles => "Check game files",
+            Self::DismissGameFileCheck => "Dismiss the game file check",
             Self::OpenSavesBackup => "Open the backup of saved files",
             Self::DismissSavesPutAside => "Dismiss the saved files put aside",
             Self::RequestFullSnapshot => "Request full UI snapshot",

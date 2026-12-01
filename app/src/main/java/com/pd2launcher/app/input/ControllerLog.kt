@@ -7,7 +7,7 @@ import android.os.Looper
 import android.view.InputDevice
 
 /**
- * The controllers log (`files/logs/controllers.log`, which Share logs packs): one line for each
+ * The controllers log (`files/logs/controllers.log`, which Save logs packs): one line for each
  * controller ([isController]) when it connects, and again only when its line changes (the device
  * changed); when the app comes to the front, lines for controllers it has not written yet and
  * "gone" for those removed while it was away. A line has the name, Android's vendor and product

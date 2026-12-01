@@ -3,7 +3,7 @@ package com.pd2launcher.app
 import java.util.Locale
 
 /**
- * The game's frames in the service log, which Share logs and Save logs give, from its present
+ * The game's frames in the service log, which Save logs gives, from its present
  * counter ([PresentCounter]): while the game runs, lines for each wait of more than [STALL_MS] for
  * a new picture while the game is on the screen (when the wait passes [STALL_MS], [LONG_WAIT_MS]
  * and [VERY_LONG_WAIT_MS], and when it ends; a wait that starts less than [STALL_LINE_MS] after

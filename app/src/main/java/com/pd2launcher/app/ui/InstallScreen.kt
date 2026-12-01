@@ -2,7 +2,9 @@ package com.pd2launcher.app.ui
 
 import android.os.SystemClock
 import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -18,6 +20,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.pd2launcher.app.Failures
 import com.pd2launcher.app.Framebuffer
+import com.pd2launcher.app.GameFileCheck
 import com.pd2launcher.app.LauncherSettings
 import com.pd2launcher.app.Line
 import com.pd2launcher.app.Onboarding
@@ -28,6 +31,7 @@ import com.pd2launcher.app.SourceChoice
 import com.pd2launcher.app.Tone
 import com.pd2launcher.app.control.EnvironmentPart
 import com.pd2launcher.app.control.EnvironmentSetup
+import com.pd2launcher.app.control.GameFileCheckState
 import com.pd2launcher.app.control.Host
 import com.pd2launcher.app.control.InstallSource
 import com.pd2launcher.app.control.Installation
@@ -791,7 +795,7 @@ object InstallProgress {
  * helpers time out (up to ten minutes); then Resume goes on at the same step. Nothing starts
  * until [onInstall]. [onBack] goes back a step; not while install work runs or starts
  * ([backShown]). Under the tasks, what the page must say ([installNote]); under a problem, and while
- * it runs or is paused, Share logs and Save logs.
+ * it runs or is paused, Save logs.
  */
 @Composable
 fun InstallScreen(
@@ -883,7 +887,7 @@ fun InstallScreen(
         // Under a problem, and while it runs or is paused, so a step that looks stuck can be reported
         // before it fails; one place, so the links and their note stay when the install fails.
         if (note == Note.PROBLEM || working || view.state == InstallState.STOPPED) {
-            ShareLogsLink(Modifier.padding(top = 4.dp))
+            SaveLogsLink(Modifier.padding(top = 4.dp))
         }
     }
 }
@@ -908,8 +912,12 @@ fun installNote(view: InstallView): Note? = when {
  * rejected, Import of that game comes first (the corner Check again takes otherwise; Check again
  * moves under the rows), and Start over second. [logs]: on every Repair of an installed game
  * ([Onboarding.repairLinks]: held on screen, where its Back leaves the app, opened from Play, or
- * through Check again), Share logs and Save logs under the rows. No Settings link (the owner,
+ * through Check again), Save logs under the rows. No Settings link (the owner,
  * 2026-11-04: "in the repair section, there's a settings link. We should remove that.").
+ * [onCheckGameFiles]: Check game files under the rows (null: the engine cannot, or no game is
+ * installed; [com.pd2launcher.app.GameFileCheck.shown]), after its question; its progress and
+ * result show there too, until [onDismissGameFileCheck]. While it runs Check again and Start over
+ * wait (the engine refuses them).
  */
 @Composable
 fun RepairScreen(
@@ -919,10 +927,18 @@ fun RepairScreen(
     onBack: () -> Unit,
     onImport: (() -> Unit)? = null,
     logs: Boolean = false,
+    onCheckGameFiles: (() -> Unit)? = null,
+    onDismissGameFileCheck: () -> Unit = {},
 ) {
     val snapshot = session.snapshot
     val focus = remember { FocusRequester() }
     var confirm by remember { mutableStateOf(false) }
+    var askCheck by remember { mutableStateOf(false) }
+    var refocusCheck by remember { mutableStateOf(false) }
+    val checkFocus = remember { FocusRequester() }
+    val dismissFocus = remember { FocusRequester() }
+    val fileCheck = snapshot?.gameFileCheck
+    FileCheckFocus(fileCheck?.state, focus, checkFocus, dismissFocus)
     var pressed by remember { mutableStateOf(false) }
     var sawReset by remember { mutableStateOf(false) }
     val resetJob = snapshot?.activeJob == Job.RESET
@@ -939,96 +955,148 @@ fun RepairScreen(
     LaunchedEffect(session.refusal) { if (session.refusal != null && !sawReset) pressed = false }
     val resetting = pressed || resetJob
     InitialFocus(focus, confirm)
-    val checking = snapshot == null || snapshot.host == Host.CHECKING || snapshot.activeJob != null
-    FlowShell(
-        step = null,
-        title = stringResource(R.string.repair_title),
-        intro = stringResource(R.string.repair_intro),
-        onBack = { if (confirm) confirm = false else onBack() },
-        // Its two actions take the corners: Start over (then Keep) left, Check again (then the
-        // confirmed Start over) right.
-        secondary = {
-            if (!confirm) {
-                CornerPill(stringResource(R.string.repair_start_over), { confirm = true }, Kind.DANGER, enabled = !checking)
-            } else {
-                CornerPill(stringResource(R.string.repair_keep), { confirm = false }, enabled = !resetting, focusRequester = focus)
-            }
-        },
-        action = {
-            if (!confirm && onImport != null) {
-                CornerPill(stringResource(R.string.repair_import), onImport, Kind.PRIMARY, enabled = !checking, focusRequester = focus)
-            } else if (!confirm) {
-                CornerPill(stringResource(R.string.action_check_again), onCheckAgain, Kind.PRIMARY, enabled = !checking, focusRequester = focus)
-            } else {
-                CornerPill(
-                    stringResource(R.string.repair_confirm),
-                    {
-                        pressed = true
-                        onStartOver()
-                    },
-                    Kind.DANGER, enabled = !resetting,
-                )
-            }
-        },
-    ) {
-        if (confirm) {
-            Banner(stringResource(R.string.repair_confirm_body), Palette.Red, Modifier.padding(vertical = 8.dp))
-        } else if (onImport != null) {
-            Banner(stringResource(R.string.repair_import_body), Palette.Teal, Modifier.padding(vertical = 8.dp))
-            LauncherButton(stringResource(R.string.action_check_again), onCheckAgain, Modifier.padding(bottom = 8.dp), enabled = !checking)
-        }
-        val installation = snapshot?.installation
-        // The folder it uses in place is gone: only Start over goes on, and nothing else can be checked.
-        val folderGone = snapshot?.gameFolder?.available == false
-        StatusLine(
-            if (installation == Installation.READY) Tone.OK else if (installation == null) Tone.PENDING else Tone.WARNING,
-            stringResource(R.string.repair_row_installation),
-            listOf(stringResource(if (folderGone) R.string.repair_installation_folder_gone else installationText(installation))),
-        )
-        Rule()
-        val update = snapshot?.update ?: Update.UNKNOWN
-        // Settings → Game → Check for game updates is off: the engine checks nothing.
-        val checksOff = LauncherSettings.pd2UpdatesOff(snapshot?.settings)
-        StatusLine(
-            if (checksOff) {
-                Tone.PENDING
-            } else {
-                when (update) {
-                    Update.UP_TO_DATE -> Tone.OK
-                    Update.AVAILABLE, Update.CHECK_FAILED -> Tone.WARNING
-                    Update.CHECKING -> Tone.WORKING
-                    Update.UNKNOWN -> Tone.PENDING
+    val checking = snapshot == null || snapshot.host == Host.CHECKING || snapshot.activeJob != null ||
+        fileCheck?.state == GameFileCheckState.RUNNING
+    Box(Modifier.fillMaxSize()) {
+        FlowShell(
+            step = null,
+            title = stringResource(R.string.repair_title),
+            intro = stringResource(R.string.repair_intro),
+            onBack = { if (confirm) confirm = false else onBack() },
+            // Its two actions take the corners: Start over (then Keep) left, Check again (then the
+            // confirmed Start over) right.
+            secondary = {
+                if (!confirm) {
+                    CornerPill(stringResource(R.string.repair_start_over), { confirm = true }, Kind.DANGER, enabled = !checking)
+                } else {
+                    CornerPill(stringResource(R.string.repair_keep), { confirm = false }, enabled = !resetting, focusRequester = focus)
                 }
             },
-            stringResource(R.string.repair_row_update),
-            listOf(stringResource(if (checksOff) R.string.update_checks_off else updateText(update))),
-            dim = checksOff || update == Update.UNKNOWN,
-        )
-        Rule()
-        val host = snapshot?.host
-        StatusLine(
-            when (host) {
-                Host.SUPPORTED -> Tone.OK
-                Host.UNSUPPORTED -> Tone.ERROR
-                else -> Tone.WORKING
+            action = {
+                if (!confirm && onImport != null) {
+                    CornerPill(stringResource(R.string.repair_import), onImport, Kind.PRIMARY, enabled = !checking, focusRequester = focus)
+                } else if (!confirm) {
+                    CornerPill(stringResource(R.string.action_check_again), onCheckAgain, Kind.PRIMARY, enabled = !checking, focusRequester = focus)
+                } else {
+                    CornerPill(
+                        stringResource(R.string.repair_confirm),
+                        {
+                            pressed = true
+                            onStartOver()
+                        },
+                        Kind.DANGER, enabled = !resetting,
+                    )
+                }
             },
-            stringResource(R.string.row_host),
-            listOf(
-                stringResource(
-                    when {
-                        folderGone -> R.string.host_folder_gone_short
-                        host == Host.UNSUPPORTED -> R.string.host_missing_short
-                        host == Host.SUPPORTED -> R.string.host_supported
-                        else -> R.string.host_checking
-                    },
-                ),
-            ),
-        )
-        repairWaits(resetting, checking)?.let { WaitNote(stringResource(it)) }
-        if (logs) {
+        ) {
+            if (confirm) {
+                Banner(stringResource(R.string.repair_confirm_body), Palette.Red, Modifier.padding(vertical = 8.dp))
+            } else if (onImport != null) {
+                Banner(stringResource(R.string.repair_import_body), Palette.Teal, Modifier.padding(vertical = 8.dp))
+                LauncherButton(stringResource(R.string.action_check_again), onCheckAgain, Modifier.padding(bottom = 8.dp), enabled = !checking)
+            }
+            val installation = snapshot?.installation
+            // The folder it uses in place is gone: only Start over goes on, and nothing else can be checked.
+            val folderGone = snapshot?.gameFolder?.available == false
+            StatusLine(
+                if (installation == Installation.READY) Tone.OK else if (installation == null) Tone.PENDING else Tone.WARNING,
+                stringResource(R.string.repair_row_installation),
+                listOf(stringResource(if (folderGone) R.string.repair_installation_folder_gone else installationText(installation))),
+            )
             Rule()
-            ShareLogsLink()
+            val update = snapshot?.update ?: Update.UNKNOWN
+            // Settings → Game → Check for game updates is off: the engine checks nothing.
+            val checksOff = LauncherSettings.pd2UpdatesOff(snapshot?.settings)
+            StatusLine(
+                if (checksOff) {
+                    Tone.PENDING
+                } else {
+                    when (update) {
+                        Update.UP_TO_DATE -> Tone.OK
+                        Update.AVAILABLE, Update.CHECK_FAILED -> Tone.WARNING
+                        Update.CHECKING -> Tone.WORKING
+                        Update.UNKNOWN -> Tone.PENDING
+                    }
+                },
+                stringResource(R.string.repair_row_update),
+                listOf(stringResource(if (checksOff) R.string.update_checks_off else updateText(update))),
+                dim = checksOff || update == Update.UNKNOWN,
+            )
+            Rule()
+            val host = snapshot?.host
+            StatusLine(
+                when (host) {
+                    Host.SUPPORTED -> Tone.OK
+                    Host.UNSUPPORTED -> Tone.ERROR
+                    else -> Tone.WORKING
+                },
+                stringResource(R.string.row_host),
+                listOf(
+                    stringResource(
+                        when {
+                            folderGone -> R.string.host_folder_gone_short
+                            host == Host.UNSUPPORTED -> R.string.host_missing_short
+                            host == Host.SUPPORTED -> R.string.host_supported
+                            else -> R.string.host_checking
+                        },
+                    ),
+                ),
+            )
+            if (onCheckGameFiles != null || fileCheck != null) {
+                Rule()
+                GameFileCheckRows(
+                    fileCheck, enabled = !resetting && GameFileCheck.startable(snapshot), onCheck = { askCheck = true }.takeIf { onCheckGameFiles != null },
+                    onDismiss = onDismissGameFileCheck, checkFocus = checkFocus, dismissFocus = dismissFocus,
+                )
+            }
+            repairWaits(resetting, checking)?.let { WaitNote(stringResource(it)) }
+            if (logs) {
+                Rule()
+                SaveLogsLink()
+            }
         }
+        // Cancel or Back gives the focus back to Check game files once the question has left the
+        // screen (asked while it shows, the panel still holds the focus and the request is lost).
+        LaunchedEffect(refocusCheck) {
+            if (refocusCheck) {
+                runCatching { checkFocus.requestFocus() }
+                refocusCheck = false
+            }
+        }
+        if (askCheck && onCheckGameFiles != null) {
+            GameFileCheckQuestion(
+                onCheck = {
+                    askCheck = false
+                    onCheckGameFiles()
+                },
+                onCancel = {
+                    askCheck = false
+                    refocusCheck = true
+                },
+            )
+        }
+    }
+}
+
+/**
+ * Where the controller's focus goes as Check game files changes [state] (not as Repair opens): to
+ * the corner action while it runs (its own action is gone), to OK at its result, and back to Check
+ * game files once the result is closed.
+ */
+@Composable
+private fun FileCheckFocus(state: GameFileCheckState?, corner: FocusRequester, checkFocus: FocusRequester, dismissFocus: FocusRequester) {
+    var last by remember { mutableStateOf(state) }
+    LaunchedEffect(state) {
+        if (state != last) {
+            runCatching {
+                when (state) {
+                    GameFileCheckState.RUNNING -> corner.requestFocus()
+                    GameFileCheckState.DONE, GameFileCheckState.FAILED -> dismissFocus.requestFocus()
+                    null -> checkFocus.requestFocus()
+                }
+            }
+        }
+        last = state
     }
 }
 

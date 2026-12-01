@@ -32,10 +32,10 @@ object LauncherFiles {
     /** The most of a program's start read for its version ([version]): .NET's program host keeps it near the start. */
     const val VERSION_SCAN = 1L shl 20
 
-    /** The most of each file Share logs packs ([shareTexts]): its end. */
+    /** The most of each file Save logs packs ([shareTexts]): its end. */
     const val SHARE_TAIL = 64 * 1024
 
-    /** The newest error reports Share logs packs. */
+    /** The newest error reports Save logs packs. */
     const val SHARE_REPORTS = 3
 
     /** The most of a log's new part the run's end shows ([changes]): its end. */
@@ -181,7 +181,7 @@ object LauncherFiles {
     )
 
     /**
-     * The launcher's own logs for Share logs, as `launcher/<name>` texts: [UPDATE_LOG],
+     * The launcher's own logs for Save logs, as `launcher/<name>` texts: [UPDATE_LOG],
      * [UPDATE_DEBUG_LOG] and the [SHARE_REPORTS] newest error reports, each its last [SHARE_TAIL]
      * bytes, line by line [redact]ed. Empty without the folder.
      */

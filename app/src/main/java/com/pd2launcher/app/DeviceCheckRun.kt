@@ -22,7 +22,7 @@ object DeviceCheckRun {
     val state: StateFlow<DeviceCheckState> = _state.asStateFlow()
 
     /**
-     * The check's own log in `files/logs` ([LOG_NAME]; Share logs packs it), for its baseline
+     * The check's own log in `files/logs` ([LOG_NAME]; Save logs packs it), for its baseline
      * lines: logcat drops them within a minute on some phones (a phone check of 2026-11-04).
      */
     @Volatile private var file: RotatingLog? = null

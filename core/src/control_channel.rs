@@ -50,11 +50,11 @@ use crate::{
     audit::WineLibrary,
     presentation::{
         self, ActiveJobView, AuthorizationInput, AuthorizationInputError, AuthorizationView,
-        DirectDrawRendererView, DownloadSourceView, ExistingProblemView, GameNoticeView, GameView,
-        HostView, ImportModeView, InstallSourceView, InstallerMediaView, Intent, OperationPhase,
-        OperationStatusView, Prerequisite, ReduceOutcome, RendererPreferenceView, ReportView,
-        ResultNextStep, SequencedEvent, ServiceEndpoint, SettingsChange, SettingsPersistenceView,
-        SetupStep, SourceBadgeView, UiReducer, UiSnapshot,
+        DirectDrawRendererView, DownloadSourceView, ExistingProblemView, GameFileCheckView,
+        GameNoticeView, GameView, HostView, ImportModeView, InstallSourceView, InstallerMediaView,
+        Intent, OperationPhase, OperationStatusView, Prerequisite, ReduceOutcome,
+        RendererPreferenceView, ReportView, ResultNextStep, SequencedEvent, ServiceEndpoint,
+        SettingsChange, SettingsPersistenceView, SetupStep, SourceBadgeView, UiReducer, UiSnapshot,
     },
     sources::DownloadArtifact,
 };
@@ -70,8 +70,10 @@ pub(crate) const PROTOCOL: u32 = 8;
 /// within the same protocol: `gdi_adjmouse`, a DirectDraw start with the
 /// `software` renderer (`renderer=gdi`) also writes `adjmouse=true` and puts
 /// the earlier lines back afterwards ([`crate::process`]'s `ddraw`), so the
-/// Android app offers its Software driver only with it.
-pub(crate) const CAPABILITIES: &[&str] = &["gdi_adjmouse"];
+/// Android app offers its Software driver only with it; `game_file_check`,
+/// the commands `check_game_files` and `dismiss_game_file_check` and the
+/// snapshot's `game_file_check`.
+pub(crate) const CAPABILITIES: &[&str] = &["gdi_adjmouse", "game_file_check"];
 
 /// The largest frame either side may send: 1 MiB of JSON.
 pub(crate) const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -291,6 +293,20 @@ pub(crate) enum Command {
     ExportDiagnostics,
     RevealReport,
     DismissReport,
+    /// Compare the game files with the official files (capability
+    /// `game_file_check`). It only reports; refused with
+    /// `game-file-check-not-permitted` unless the installation is Ready,
+    /// NeedsRuntime, NeedsClient, RepairRequired or Indeterminate, its game
+    /// folder is available, no job and no game runs, and the engine does not
+    /// stop. PD2's files are compared with PD2's current manifest from its
+    /// server (read only, also with the update checks off); without an
+    /// answer only Diablo II's and Lord of Destruction's files are checked
+    /// (`pd2: not_checked`). While it runs, every job, Play, the
+    /// official launcher, Start over, Check again and the other device
+    /// checks are refused with `game-file-check-running`.
+    CheckGameFiles,
+    /// Hide the result of the check (capability `game_file_check`).
+    DismissGameFileCheck,
     /// Ask for a full snapshot now.
     RequestFullSnapshot,
 }
@@ -618,6 +634,8 @@ impl Command {
             Self::ExportDiagnostics => Intent::ExportDiagnostics,
             Self::RevealReport => Intent::RevealReport,
             Self::DismissReport => Intent::DismissReport,
+            Self::CheckGameFiles => Intent::CheckGameFiles,
+            Self::DismissGameFileCheck => Intent::DismissGameFileCheck,
             Self::RequestFullSnapshot => Intent::RequestFullSnapshot,
         })
     }
@@ -779,6 +797,10 @@ pub(crate) struct Snapshot {
     pub(crate) download_sources: Vec<DownloadSource>,
     /// The report being saved, or the last one saved, until dismissed.
     pub(crate) report: Option<Report>,
+    /// Check game files: running, or its last result until dismissed or a
+    /// job starts (capability `game_file_check`); absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) game_file_check: Option<GameFileCheck>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1136,6 +1158,129 @@ pub(crate) enum Report {
     },
 }
 
+/// Check game files. `state` is `running`, `done` or `failed`; the bytes
+/// are what was read of what there is to read (both the total once done);
+/// `checked` and `good` count the files, `problems` lists the files that
+/// are not good; `reason` is the stable code of a failed check. `pd2` is
+/// `current` when PD2's files were compared with PD2's current manifest
+/// from its server, else `not_checked` (no answer from the server: only
+/// Diablo II's and Lord of Destruction's files; also while running).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct GameFileCheck {
+    pub(crate) state: GameFileCheckState,
+    pub(crate) done_bytes: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) checked: u32,
+    pub(crate) good: u32,
+    pub(crate) problems: Vec<GameFileProblem>,
+    pub(crate) reason: Option<String>,
+    pub(crate) pd2: Pd2Check,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Pd2Check {
+    Current,
+    NotChecked,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GameFileCheckState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// One file that is not as the official one: its part (`d2`, `lod` or
+/// `pd2`) and its path below the game folder.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct GameFileProblem {
+    pub(crate) part: GamePart,
+    pub(crate) path: String,
+    pub(crate) state: GameFileState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GamePart {
+    D2,
+    Lod,
+    Pd2,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GameFileState {
+    Different,
+    Missing,
+}
+
+impl GameFileCheck {
+    fn project(view: &GameFileCheckView) -> Self {
+        use crate::game_file_check::{FileState, GamePart as Part};
+        let empty = Self {
+            state: GameFileCheckState::Running,
+            done_bytes: 0,
+            total_bytes: 0,
+            checked: 0,
+            good: 0,
+            problems: Vec::new(),
+            reason: None,
+            pd2: Pd2Check::NotChecked,
+        };
+        match view {
+            GameFileCheckView::Running {
+                done_bytes,
+                total_bytes,
+            } => Self {
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+                ..empty
+            },
+            GameFileCheckView::Done {
+                bytes,
+                pd2_checked,
+                checked,
+                good,
+                problems,
+            } => Self {
+                state: GameFileCheckState::Done,
+                pd2: if *pd2_checked {
+                    Pd2Check::Current
+                } else {
+                    Pd2Check::NotChecked
+                },
+                done_bytes: *bytes,
+                total_bytes: *bytes,
+                checked: *checked,
+                good: *good,
+                problems: problems
+                    .iter()
+                    .map(|file| GameFileProblem {
+                        part: match file.part {
+                            Part::D2 => GamePart::D2,
+                            Part::Lod => GamePart::Lod,
+                            Part::Pd2 => GamePart::Pd2,
+                        },
+                        path: file.path.clone(),
+                        state: match file.state {
+                            FileState::Missing => GameFileState::Missing,
+                            FileState::Different | FileState::Good => GameFileState::Different,
+                        },
+                    })
+                    .collect(),
+                ..empty
+            },
+            GameFileCheckView::Failed(reason) => Self {
+                state: GameFileCheckState::Failed,
+                reason: Some((*reason).to_owned()),
+                ..empty
+            },
+        }
+    }
+}
+
 impl Snapshot {
     /// The protocol's view of the Launcher's presentation state.
     pub(crate) fn project(snapshot: &UiSnapshot) -> Self {
@@ -1306,6 +1451,7 @@ impl Snapshot {
                     reason: (*reason).to_owned(),
                 },
             }),
+            game_file_check: snapshot.game_file_check().map(GameFileCheck::project),
         }
     }
 }
@@ -1943,6 +2089,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::game_file_check::{CheckedFile, FileState, GamePart as GameFilePart};
     use crate::operation::EnvironmentProgress;
     use crate::presentation::{
         DistroFamily, DownloadsView, ExistingInstallView, GameFolderView, LaunchSettingsView,
@@ -1955,7 +2102,7 @@ mod tests {
     /// How many commands the protocol has. A new command needs a sample:
     /// `expected_label` does not compile without it, and this count keeps
     /// the samples complete.
-    const COMMANDS: usize = 30;
+    const COMMANDS: usize = 32;
 
     /// Obviously fake keys: tests never hold real ones. These are the test
     /// builds' fake keys, which pass the check only there.
@@ -2074,6 +2221,8 @@ mod tests {
             Command::DismissReport,
             Command::RequestFullSnapshot,
             Command::DiscardDownloads,
+            Command::CheckGameFiles,
+            Command::DismissGameFileCheck,
         ]
     }
 
@@ -2130,6 +2279,8 @@ mod tests {
             Command::ExportDiagnostics => "Save a redacted report",
             Command::RevealReport => "Open the report's folder",
             Command::DismissReport => "Dismiss the saved report",
+            Command::CheckGameFiles => "Check game files",
+            Command::DismissGameFileCheck => "Dismiss the game file check",
             Command::RequestFullSnapshot => "Request full UI snapshot",
         }
     }
@@ -2170,6 +2321,93 @@ mod tests {
         ] {
             assert!(!labels.contains(&disabled), "{disabled} has a command");
         }
+    }
+
+    #[test]
+    fn the_game_file_check_goes_both_ways_in_its_own_names() {
+        let command: AppMessage = serde_json::from_str(
+            r#"{"type":"command","seq":3,"intent":{"type":"check_game_files"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            command,
+            AppMessage::Command {
+                seq: 3,
+                intent: Command::CheckGameFiles
+            }
+        );
+        let dismiss: Command =
+            serde_json::from_str(r#"{"type":"dismiss_game_file_check"}"#).unwrap();
+        assert_eq!(dismiss, Command::DismissGameFileCheck);
+        assert!(CAPABILITIES.contains(&"game_file_check"));
+
+        let project = |view: GameFileCheckView| {
+            serde_json::to_value(
+                Snapshot::project(&UiSnapshot::initial().with_game_file_check(Some(view)))
+                    .game_file_check,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            project(GameFileCheckView::Running {
+                done_bytes: 5,
+                total_bytes: 10
+            }),
+            serde_json::json!({
+                "state": "running", "done_bytes": 5, "total_bytes": 10,
+                "checked": 0, "good": 0, "problems": [], "reason": null,
+                "pd2": "not_checked"
+            })
+        );
+        assert_eq!(
+            project(GameFileCheckView::Done {
+                bytes: 10,
+                pd2_checked: true,
+                checked: 3,
+                good: 1,
+                problems: vec![
+                    CheckedFile {
+                        part: GameFilePart::D2,
+                        path: "d2data.mpq".to_owned(),
+                        state: FileState::Different,
+                    },
+                    CheckedFile {
+                        part: GameFilePart::Pd2,
+                        path: "ProjectD2/Game.exe".to_owned(),
+                        state: FileState::Missing,
+                    },
+                ],
+            }),
+            serde_json::json!({
+                "state": "done", "done_bytes": 10, "total_bytes": 10,
+                "checked": 3, "good": 1, "reason": null, "pd2": "current",
+                "problems": [
+                    {"part": "d2", "path": "d2data.mpq", "state": "different"},
+                    {"part": "pd2", "path": "ProjectD2/Game.exe", "state": "missing"}
+                ]
+            })
+        );
+        assert_eq!(
+            project(GameFileCheckView::Failed("game-folder-unavailable"))["reason"],
+            "game-folder-unavailable"
+        );
+        // No answer from PD2's server: Diablo II and Lord of Destruction only.
+        let without_pd2 = project(GameFileCheckView::Done {
+            bytes: 10,
+            pd2_checked: false,
+            checked: 17,
+            good: 17,
+            problems: Vec::new(),
+        });
+        assert_eq!(without_pd2["state"], "done");
+        assert_eq!(without_pd2["pd2"], "not_checked");
+        assert!(without_pd2["reason"].is_null());
+        let none = serde_json::to_value(Snapshot::project(&UiSnapshot::initial())).unwrap();
+        assert!(none.get("game_file_check").is_none());
+        // The snapshot reads back the same.
+        let snapshot = Snapshot::project(&full_ui_snapshot());
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert_eq!(serde_json::from_str::<Snapshot>(&text).unwrap(), snapshot);
     }
 
     #[test]
@@ -2750,6 +2988,24 @@ mod tests {
                 ),
                 opened: Some(false),
             }))
+            .with_game_file_check(Some(GameFileCheckView::Done {
+                bytes: 2_029_612_093,
+                pd2_checked: true,
+                checked: 70,
+                good: 68,
+                problems: vec![
+                    CheckedFile {
+                        part: GameFilePart::Lod,
+                        path: "patch_d2.mpq".to_owned(),
+                        state: FileState::Different,
+                    },
+                    CheckedFile {
+                        part: GameFilePart::Pd2,
+                        path: "ProjectD2/ProjectDiablo.dll".to_owned(),
+                        state: FileState::Missing,
+                    },
+                ],
+            }))
             .with_system(SystemContractView {
                 host: "Android".to_owned(),
                 runtime: String::new(),
@@ -2936,6 +3192,19 @@ mod tests {
             .with_report(Some(ReportView::Saved {
                 path,
                 opened: Some(true),
+            }))
+            .with_game_file_check(Some(GameFileCheckView::Done {
+                bytes: u64::MAX,
+                pd2_checked: false,
+                checked: 100,
+                good: 0,
+                problems: (0..100)
+                    .map(|index| CheckedFile {
+                        part: GameFilePart::Pd2,
+                        path: format!("ProjectD2/{}{index}.dll", "x".repeat(200)),
+                        state: FileState::Different,
+                    })
+                    .collect(),
             }))
             .with_system(SystemContractView {
                 host: text.clone(),

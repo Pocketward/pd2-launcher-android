@@ -32,13 +32,16 @@ pub(crate) use fetch::{Cancelled, Download, HttpTransport, Limits, Outcome, Payl
 pub(crate) use keys::{KeyField, KeyProblem, NormalizedKey, check as check_key};
 #[cfg(test)]
 pub(crate) use keys::{TEST_BASE_KEY, TEST_EXPANSION_KEY, check_without_test_keys};
-pub(crate) use mpq::Archive;
+pub(crate) use keystore::{BASE_KEY_MEMBER, EXPANSION_KEY_MEMBER, OWNER_MEMBER};
 #[cfg(test)]
 pub(crate) use mpq::tests::build as build_test_archive;
+pub(crate) use mpq::{Archive, MpqError, RawMember, hash as mpq_hash};
 pub(crate) use native::{
     BASE_GAME as BASE_GAME_PLAN, EXPANSION as EXPANSION_PLAN, NativeError, SCRIPT_MEMBER,
     check_plan, run as run_native,
 };
+#[cfg(test)]
+pub(crate) use script::Operation;
 pub(crate) use script::plan as read_script;
 pub(crate) use torrent::{AccessCookie, Torrent};
 

@@ -1,9 +1,5 @@
 package com.pd2launcher.app
 
-import android.content.ClipData
-import android.content.Context
-import android.content.Intent
-import androidx.core.content.FileProvider
 import com.pd2launcher.app.control.Report
 import java.io.File
 import java.io.IOException
@@ -21,24 +17,23 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Share logs and Save logs (Save logs in Settings → Help, both beside a failure on Check, Download and Install): one zip with
+ * Save logs (in Settings → Help, beside a failure on Check, Download and Install, and on Repair): one zip with
  * `device.txt` (what the app knows about this device and the installation), the logs of the
  * processes the app starts and its own (`files/logs`, under `app/`, the official PD2 launcher's
  * runs among them: [OfficialLauncherLog]), the official launcher's own logs from the game folder
  * (under `launcher/`, [LauncherFiles.shareTexts]), Project Diablo 2's own settings files from the game
  * folder (under `game-config/`, [GameConfigFiles.shareTexts]), every setting the app keeps
- * (`settings.txt`, [SettingsSnapshot]), the engine's diagnostics and the report it saves for the
- * share (under `engine/`), handed to Android's share sheet. None holds a CD key: the app
+ * (`settings.txt`, [SettingsSnapshot]), and the engine's diagnostics and the report it saves for
+ * it (under `engine/`). The player shares the saved file. None holds a CD key: the app
  * never logs one, the official launcher has none, and the engine's diagnostics and report leave
  * out process arguments.
  * The app's own logs are not redacted: they can name the player's characters and network
- * addresses, which the row says. The zips are in [folder] (`res/xml/shared_logs.xml`); the next
- * share or save removes those older than [KEEP_MS]. Save logs packs the same zip and copies it where
- * the player chooses on Android's "Save as" screen ([saveTo]): the share sheet lists only apps that
- * take a zip, and many phones have none that keeps it on the device.
+ * addresses, which the row says. The zips are in [folder]; the next save removes those older than
+ * [KEEP_MS]. Save logs copies the zip where the player chooses on Android's "Save as" screen
+ * ([saveTo]).
  */
 object LogShare {
-    /** How long a zip stays in [folder]: an app it was shared with may read it only when it sends it. */
+    /** How long a zip stays in [folder]: until the "Save as" screen answers, which can take a while. */
     const val KEEP_MS = 60 * 60 * 1000L
 
     /**
@@ -51,7 +46,7 @@ object LogShare {
     /** One file in the zip: [name] in it, read from [file]. */
     data class Entry(val name: String, val file: File)
 
-    /** What Share logs follows while it waits for the engine's report: whether the engine is connected, and its report. */
+    /** What Save logs follows while it waits for the engine's report: whether the engine is connected, and its report. */
     data class ReportWatch(val connected: Boolean, val report: Report?)
 
     /** How the wait for the engine's report ended; [describe] says it in `device.txt`. */
@@ -109,7 +104,7 @@ object LogShare {
         is ReportOutcome.TimedOut -> "none within ${outcome.waitedMs} ms"
     }
 
-    /** The zip's folder in the app's cache, the one the share sheet's provider serves. */
+    /** The zip's folder in the app's cache, until Save logs copies it. */
     fun folder(cacheDir: File): File = File(cacheDir, "shared-logs")
 
     /**
@@ -221,19 +216,6 @@ object LogShare {
             runCatching(delete)
             throw error
         }
-    }
-
-    /** Android's share sheet for [zip]; the app the player picks reads it through the URI the share grants. */
-    fun chooser(context: Context, zip: File, subject: String, title: String): Intent {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.logs", zip)
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "application/zip"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            clipData = ClipData.newRawUri(subject, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        return Intent.createChooser(send, title)
     }
 
     private fun regularFiles(folder: File): List<File> =

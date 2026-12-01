@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Repair → Check game files (GameFileCheck.kt, ui/GameFileCheckRows.kt). -->
+    <string name="game_file_check_action">Check game files</string>
+    <string name="game_file_check_title">Check game files</string>
+    <string name="game_file_check_body">This checks that your game files are complete and correct. It compares them byte for byte with the files of the official Diablo II and Lord of Destruction installers, and with PD2\'s current files. Files also show as different when they come from another installer version (for example an older one), when PD2 is out of date, or when you use a modded PD2. If your game runs well, you can safely ignore these differences.</string>
+    <string name="game_file_check_start">Check</string>
+    <string name="game_file_check_cancel">Cancel</string>
+    <string name="game_file_check_row">Game files</string>
+    <string name="game_file_check_running">Checking the game files…</string>
+    <string name="game_file_check_all_good">All %1$d game files match the official files.</string>
+    <string name="game_file_check_advice">If your game runs well, you can safely ignore this: the files can come from another installer version or a modded PD2. To replace them: Start over, then install or import again.</string>
+    <string name="game_file_check_pd2_not_checked">No network: only Diablo II and Lord of Destruction were checked. PD2\'s files need the internet.</string>
+    <string name="game_file_check_failed">The check did not finish. Try again.</string>
+    <string name="game_file_check_dismiss">OK</string>
+    <string name="game_file_check_part_d2">D2</string>
+    <string name="game_file_check_part_lod">LoD</string>
+    <string name="game_file_check_part_pd2">PD2</string>
+    <!-- A part's line in a result with differences: "D2: all files match", "PD2: 8 different, 1 missing". -->
+    <string name="game_file_check_part_good">%1$s: all files match</string>
+    <string name="game_file_check_part_counts">%1$s: %2$s</string>
+    <string name="game_file_check_count_different">%1$d different</string>
+    <string name="game_file_check_count_missing">%1$d missing</string>
+    <string name="game_file_check_different">Different</string>
+    <string name="game_file_check_missing">Missing</string>
+    <!-- After an import made the game ready, once (Play). -->
+    <string name="import_check_title">Check the imported files?</string>
+    <string name="import_check_body">This checks that the import copied every file correctly. It compares the files byte for byte with the official installers\' files. A copy from another installer version, or a modded PD2, shows as different: if your game runs well, you can safely ignore that.</string>
+    <string name="import_check_start">Check</string>
+    <string name="import_check_skip">Skip</string>
+    <!-- After an import that kept the folder's own PD2, once (Play). -->
+    <string name="import_official_title">Is this the official Project Diablo 2?</string>
+    <string name="import_official_body">Modded: the app does not check or change its files, and turns off game updates.\n\nUpdate and check: the check compares with the newest PD2 files, so the app first updates Project Diablo 2 to the newest version, then checks every file.</string>
+    <string name="import_official_modded">Modded</string>
+    <string name="import_official_check">Update and check</string>
+    <!-- The engine's refusals of Check game files and of work while it runs (Refusal.kt). -->
+    <string name="refusal_game_file_check">The game files can\'t be checked now. Wait until nothing else runs, then try again.</string>
+    <string name="refusal_game_file_check_running">The game files are being checked. Wait for the check to finish, then try again.</string>
+</resources>

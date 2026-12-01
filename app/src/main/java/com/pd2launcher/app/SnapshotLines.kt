@@ -9,9 +9,9 @@ import java.util.TimeZone
  * The service log's `engine snapshot` lines: one for each change of what a snapshot says
  * ([SessionService]'s summary, without its `seq`). The engine sends a snapshot for each change of its
  * state, many a second while a job downloads, and most say what the one before said; those are
- * counted, and the next line says how many came and until when. Share logs and Save logs write the
+ * counted, and the next line says how many came and until when. Save logs write the
  * count so far ([checkpoint]), and so does a new engine ([restart]), whose first snapshot always gets
- * a line. Thread-safe: the snapshot collection, Share logs and the service's end use it, and each
+ * a line. Thread-safe: the snapshot collection, Save logs and the service's end use it, and each
  * writes its line with [write] under the same lock, so the log has the lines in their order.
  */
 class SnapshotLines(private val write: (String) -> Unit, private val zone: TimeZone = TimeZone.getDefault()) {
@@ -33,7 +33,7 @@ class SnapshotLines(private val write: (String) -> Unit, private val zone: TimeZ
         write("engine snapshot seq=$seq $summary$before")
     }
 
-    /** The line with the repeats counted since the last line, if any (for Share logs, the service's end); the next repeats count from 0. */
+    /** The line with the repeats counted since the last line, if any (for Save logs, the service's end); the next repeats count from 0. */
     @Synchronized
     fun checkpoint() {
         if (repeats == 0) return

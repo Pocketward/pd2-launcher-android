@@ -1,0 +1,21 @@
+{
+  "files": [
+    {"path":"binkw32.dll","part":"lod","size":200704,"sha256":"3cd2c70b7245d5d358a5d7d36c8ec68195818a3197cf02d72debeb6f7cd4f273"},
+    {"path":"D2.LNG","part":"lod","size":1536,"sha256":"443b06d96aea1465b43f25c7921c9e4ea5ee391fed79108b461e232321f77433"},
+    {"path":"d2char.mpq","part":"lod","members_sha256":"117516e186f9c4204eab39a6b7c572a1746d73e38658f282f0fde1d8c0e6de50","members":10029,"older_layouts":[{"members_sha256":"f3a1361368b82787a1d660eb7c983ea46ded7b250643c297599f4fb55293ed76","members":10029}]},
+    {"path":"d2data.mpq","part":"d2","members_sha256":"6687aaab556e1d692d808b2235ab3d3d8a8d41bfcdef055915566ed1d9fac3fb","members":10839,"older_layouts":[{"members_sha256":"98e798d3cb2077ae634f793f473c14ece0ed447937255e07ebe47a5e965ac40e","members":10839}]},
+    {"path":"d2exp.mpq","part":"lod","members_sha256":"fcccbf88cab6eb585c5d091ebc84631afa7cc9f11f9a2d9a3858c5ded5c5b9e8","members":9851},
+    {"path":"d2music.mpq","part":"d2","members_sha256":"4378fa5a6fe732cf964ca9fb38e7367b5b6c234535e5fbf9a05a59a33d2de6ad","members":41},
+    {"path":"d2sfx.mpq","part":"d2","members_sha256":"59882ddbefee4f9e57479f5bc6d76cd465532880b00a5f051a94b389e9f11046","members":2328},
+    {"path":"d2speech.mpq","part":"d2","members_sha256":"388ffe5ece0e2a0c7bab91b0a8c47a47519eb456fb4ba6fb074f68c5bdea3a63","members":1565},
+    {"path":"d2video.mpq","part":"d2","members_sha256":"10c71cdad9058e46c39d4352c39243c3fcfc51bcc5ca831d3407f21b5ab26e08","members":16},
+    {"path":"d2xmusic.mpq","part":"lod","members_sha256":"7986044cbc8b3c76e3c483c41d2ca16ceafc21d0be6ad226d72a5b137e56ffb1","members":10},
+    {"path":"d2xtalk.mpq","part":"lod","members_sha256":"df9d0012c34cba3c7b67c46cc2124b76efaaebe5d5e49c6edfa330fcb7e584c3","members":476},
+    {"path":"d2xvideo.mpq","part":"lod","members_sha256":"0be6ba1d601823be407e9aae97cb7766679c2949f3ea772751d105435fb9cba3","members":4},
+    {"path":"Diablo II.exe","part":"lod","size":42984,"sha256":"24c6a5e4e55a25d7f9c982e839ece2a208d1beb07345caffc005f55e690942f9"},
+    {"path":"Game.exe","part":"lod","size":3590120,"sha256":"0680e266b1fbbc8e7815b0a7c4f67267de38fd9063fceeae2da0306389a52178"},
+    {"path":"ijl11.dll","part":"lod","size":180224,"sha256":"5a0b1c4e5d91fd67a1ad23e5ce869899b79a7282cb6e5533dc5c074eb59306ec"},
+    {"path":"patch_d2.mpq","part":"lod","members_sha256":"771576cee6c1234193668d0d80477d89d2df20ca46892ced2f53605f0430946a","members":209},
+    {"path":"SmackW32.dll","part":"lod","size":95232,"sha256":"5786b7b72667b9ea1cc4bf7762a9e313c2ad1474392907a0f3b52e4e888029bf"}
+  ]
+}

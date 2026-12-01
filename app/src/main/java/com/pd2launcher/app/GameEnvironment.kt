@@ -5,6 +5,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
+import com.pd2launcher.app.input.GameClipboard
 import com.pd2launcher.app.input.GameWindow
 import com.pd2launcher.app.input.GamepadFile
 import com.pd2launcher.app.input.PointerBounds
@@ -15,8 +16,12 @@ import com.pd2launcher.app.input.RelayWords
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /** What the Game view drives: the X screen (and the pointer area its relay has, [pointer]) and the game's pad. */
@@ -84,6 +89,8 @@ class GameEnvironment(
     @Volatile private var relay: OwnedProcess? = null
     private var screen: Framebuffer? = null
     private var relaySocket: ParcelFileDescriptor? = null
+    /** The app's copy of the X socket, from its bind until Xvfb has it ([XSocket]). */
+    private var listener: ParcelFileDescriptor? = null
     private var audio: GameAudio? = null
     @Volatile private var inBackground = false
     @Volatile private var soundInBackground = true
@@ -98,6 +105,11 @@ class GameEnvironment(
         this.soundInBackground = soundInBackground
         this.gameRunning = gameRunning
         audio?.setBackground(inBackground, soundInBackground, gameRunning)
+    }
+
+    /** The player returned to the game's window, which may have stayed visible on another display. */
+    fun recoverAudioFocus() {
+        audio?.recoverFocus()
     }
 
     /** Whether the X screen is up: Play and Install need it; a lone relay does not count. */
@@ -142,30 +154,35 @@ class GameEnvironment(
                 GraphicsRoute.VIRGL -> startVirglServer()
                 else -> null
             }
-            val xvfbArguments = listOf(
-                "Xvfb", DISPLAY, "-screen", "0", "${width}x${height}x24",
-            ) + (if (memory != null) listOf("-fbfd", "${Framebuffer.XVFB_DESCRIPTOR}") else listOf("-fbdir", paths.framebufferDir.path)) + listOf(
-                "-extension", "MIT-SHM",
-                "-nolock", "-nolisten", "tcp",
-                "-xkbdir", File(paths.userland, "usr/share/X11/xkb").path,
+            // Xvfb's first inherited descriptor: the X socket, bound here before any client looks
+            // for it; the next: the framebuffer's memfd.
+            val socket = XSocket.listen(paths.xSocket).also { listener = it }
+            val inherited = listOfNotNull(socket, memory)
+            val xvfbArguments = xvfbArguments(
+                width, height,
+                framebuffer = if (memory != null) "-fbfd" to "${Spawner.FIRST_INHERITED + 1}" else "-fbdir" to paths.framebufferDir.path,
+                listenDescriptor = Spawner.FIRST_INHERITED,
+                xkbDir = File(paths.userland, "usr/share/X11/xkb"),
             )
+            val xvfbEnv = xvfbEnvironment(env)
             // On the little cores (Android's taskset sets its own affinity, which Xvfb keeps):
-            // copying every frame there leaves the big cores' cache to the game. Some firmware
-            // refuses taskset that affinity: then Xvfb starts without it ([LittleCoresStart]).
+            // copying every frame there leaves the big cores' cache to the game. Where the
+            // firmware refuses taskset that affinity, Xvfb starts without it ([Taskset]).
             val littleCores = LittleCores.mask(LittleCores.ofDevice())
+                ?.takeIf { File(LittleCores.TASKSET).canExecute() }
+                ?.takeIf { Taskset.accepts(it) { mask -> Taskset.runs(mask, BuildConfig.DEBUG && paths.tasksetFailsForTest.exists(), log) } }
             val xvfbPath = File(bin, "Xvfb").path
-            val pinned = when {
-                littleCores == null || !File(TASKSET).canExecute() -> null
-                // Debug builds: with this file "taskset" fails at once, as on that firmware.
-                BuildConfig.DEBUG && paths.tasksetFailsForTest.exists() ->
-                    SHELL to listOf("sh", "-c", TASKSET_FAILS_FOR_TEST, "taskset", littleCores, xvfbPath) + xvfbArguments.drop(1)
-                else -> TASKSET to listOf("taskset", littleCores, xvfbPath) + xvfbArguments.drop(1)
+            val (program, arguments) = if (littleCores != null) {
+                LittleCores.TASKSET to listOf("taskset", littleCores, xvfbPath) + xvfbArguments.drop(1)
+            } else {
+                xvfbPath to xvfbArguments
             }
-            val x = littleCoresStart.start(pinned, xvfbPath to xvfbArguments, log, start = { program, arguments ->
-                starter.start("xvfb", program, arguments, env, fd3 = memory, rewrite = XvfbListenerLines()::rewrite) { process, _ ->
-                    if (xvfb == process) xvfb = null
-                }.also { xvfb = it }
-            }) { awaitFramebuffer(it, framebuffer) }
+            val x = starter.start("xvfb", program, arguments, xvfbEnv, inherited = inherited) { process, _ ->
+                if (xvfb == process) xvfb = null
+            }.also { xvfb = it }
+            awaitFramebuffer(x, framebuffer)
+            // Xvfb holds the socket now: when it ends, a client is refused at once instead of waiting.
+            closeListener()
             _framebuffer.value = framebuffer
 
             // Before any Wine process of the game: Wine's ALSA output finds its configuration and the ring.
@@ -201,7 +218,7 @@ class GameEnvironment(
         val r = try {
             starter.start(
                 "x-input-relay", File(bin, "x-input-relay").path, listOf("x-input-relay"),
-                env.filterNot { it.startsWith("DISPLAY=") } + "DISPLAY=$DISPLAY", pair.child,
+                env.filterNot { it.startsWith("DISPLAY=") } + "DISPLAY=${XSocket.display(paths.xSocket)}", pair.child,
             ) { process, _ -> if (relay == process) relay = null }
         } catch (error: IOException) {
             pair.app.close()
@@ -222,8 +239,8 @@ class GameEnvironment(
      * screen's windows, the game's window alone and where it is, or not alone (the game's own
      * buffers show only while it is alone, where it is: [PresentServer.setGameWindow], [gameWindow]);
      * on the X screen's pointer, its image while it shows ([pointer]) and where it is ([pointerAt]),
-     * which the Game view draws over the game's own buffers. Ends with the socket, leaving the X
-     * screen to show and no pointer.
+     * which the Game view draws over the game's own buffers; the game's copies ([clipboardFromGame]).
+     * Ends with the socket, leaving the X screen to show and no pointer.
      */
     private fun watchWindows(socket: ParcelFileDescriptor) {
         val input = FileInputStream(socket.fileDescriptor)
@@ -244,6 +261,7 @@ class GameEnvironment(
                             _pointerAt.value = null
                         }
                         is RelayWord.PointerAt -> _pointerAt.value = word
+                        is RelayWord.ClipboardText -> _clipboardFromGame.tryEmit(word.text)
                     }
                 }
             } catch (_: IOException) {
@@ -372,6 +390,7 @@ class GameEnvironment(
         PresentServer.stopCurrent()
         FrameClock.stop()
         closeScreen()
+        removeXSocket()
         val owned = listOfNotNull(relay, xvfb, vtest)
         if (owned.isEmpty()) {
             stopServerChildren()
@@ -393,6 +412,7 @@ class GameEnvironment(
         PresentServer.stopCurrent()
         FrameClock.stop()
         closeScreen()
+        removeXSocket()
         relay = null
         xvfb = null
         vtest = null
@@ -404,6 +424,20 @@ class GameEnvironment(
         pictureSource = null
         screen?.close()
         screen = null
+    }
+
+    private fun closeListener() {
+        try {
+            listener?.close()
+        } catch (_: IOException) {
+        }
+        listener = null
+    }
+
+    /** No client finds the X screen any more (Xvfb never removes the socket's file). */
+    private fun removeXSocket() {
+        closeListener()
+        paths.xSocket.delete()
     }
 
     private fun stopAudio() {
@@ -445,19 +479,22 @@ class GameEnvironment(
 
     companion object {
         /**
-         * Xvfb's display: `:0` for the release app, `:1` for the development build (app/build.gradle.kts),
-         * as its userland.env says, so both apps' game environments can run at once (Xvfb's abstract socket
-         * `@/tmp/.X11-unix/X<n>` is shared by every app on the device).
+         * Xvfb's command line: its only listener the inherited X socket [listenDescriptor]
+         * ([XSocket]; the display number then names nothing), the [framebuffer] option and its
+         * value (`-fbfd` and a descriptor, or `-fbdir` and a folder).
          */
-        const val DISPLAY = BuildConfig.X_DISPLAY
-        private const val TASKSET = LittleCores.TASKSET
+        internal fun xvfbArguments(width: Int, height: Int, framebuffer: Pair<String, String>, listenDescriptor: Int, xkbDir: File): List<String> =
+            listOf(
+                "Xvfb", ":0", "-listenfd", "$listenDescriptor", "-screen", "0", "${width}x${height}x24",
+                framebuffer.first, framebuffer.second,
+                "-extension", "MIT-SHM",
+                "-xkbdir", xkbDir.path,
+            )
+
+        /** Xvfb's environment: [env] without DISPLAY, which Xvfb would take as its socket's name (os/connection.c ListenOnOpenFD). */
+        internal fun xvfbEnvironment(env: List<String>): List<String> = env.filterNot { it.startsWith("DISPLAY=") }
         /** A `NAME=value` line of the debug file for the vtest server ([systemDriverDebugValues]). */
         private val DEBUG_VALUE = Regex("^[A-Za-z_][A-Za-z0-9_]*=.*$")
-        /** Debug builds' failing taskset ([SessionPaths.tasksetFailsForTest]): a shell that writes toybox's line and exits 1. */
-        private const val SHELL = "/system/bin/sh"
-        private const val TASKSET_FAILS_FOR_TEST = "echo \"taskset: failed to set pid \$\$'s affinity: Operation not permitted (debug switch)\" >&2; exit 1"
-        /** For the app's process: after one refusal of taskset, Xvfb starts without it. */
-        private val littleCoresStart = LittleCoresStart()
         private const val READY_TIMEOUT_MS = 15_000L
 
         private val _input = MutableStateFlow<GameInput?>(null)
@@ -480,6 +517,10 @@ class GameEnvironment(
         /** Where the X screen's pointer is while it shows (x-input-relay's 'P'); null before the first place, or while it shows nothing. */
         val pointerAt: StateFlow<RelayWord.PointerAt?> = _pointerAt.asStateFlow()
 
+        private val _clipboardFromGame = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        /** Each text the game copies (x-input-relay's 'T'), for Android's clipboard ([GameClipboard.fromGame]). */
+        val clipboardFromGame: SharedFlow<String> = _clipboardFromGame.asSharedFlow()
+
         /** The gamepad file, named to the game's XInput bridge in `PD2_GAMEPAD_FILE`. */
         fun gamepadFile(paths: SessionPaths) = File(paths.files, "gamepad.bin")
     }
@@ -487,29 +528,3 @@ class GameEnvironment(
 
 /** The system-driver mode's vtest server did not start ([GameEnvironment.start]). */
 class SystemDriverStartFailed(message: String, cause: Throwable) : IOException(message, cause)
-/**
- * Xvfb's four lines at each start about the folder `/tmp/.X11-unix`, which it cannot make (no
- * app may write to `/tmp` on Android; the X screen listens on its abstract socket), as one line
- * in `xvfb.log` ([ProcessStarter.start]'s rewrite): one object for each start.
- */
-class XvfbListenerLines {
-    private var said = false
-
-    /** [line] as the log writes it: the first of the four as [LINE], the others left out, any other line as it is. */
-    fun rewrite(line: String): String? {
-        if (EXPECTED.none { line.startsWith(it) }) return line
-        if (said) return null
-        said = true
-        return LINE
-    }
-
-    companion object {
-        const val LINE = "Xvfb: no /tmp/.X11-unix listener (expected on Android)"
-        private val EXPECTED = listOf(
-            "_XSERVTransmkdir: ERROR: euid != 0,directory /tmp/.X11-unix will not be created.",
-            "_XSERVTransmkdir: ERROR: Cannot create /tmp/.X11-unix",
-            "_XSERVTransSocketUNIXCreateListener: mkdir(/tmp/.X11-unix) failed",
-            "_XSERVTransMakeAllCOTSServerListeners: failed to create listener for unix",
-        )
-    }
-}

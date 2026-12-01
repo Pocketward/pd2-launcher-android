@@ -58,6 +58,8 @@ pub(crate) const ANDROID_GAME_RELATIVE: &str = "Diablo II";
 pub(crate) const GAME_LINK_TARGET: &str = "../../../Diablo II";
 /// The folder of the prefix's game folder link.
 const GAME_LINK_FOLDER: &str = "prefix/drive_c/Program Files (x86)";
+/// The link's name in [`GAME_LINK_FOLDER`].
+const GAME_LINK_NAME: &str = "Diablo II";
 /// The folder of the prefix state that the Android app keeps (the player's
 /// registry values; for the source Blizzard's installers, what those
 /// installers wrote outside the game folder), in the managed root. Start
@@ -99,9 +101,9 @@ pub(crate) fn records_directory(root: &Directory, android: bool) -> io::Result<D
 pub(crate) fn link_game(root: &Directory) -> io::Result<bool> {
     let folder = root.ensure_directory(Path::new(GAME_LINK_FOLDER))?;
     let descriptor = folder.try_clone_file()?;
-    match rustix::fs::readlinkat(&descriptor, "Diablo II", Vec::new()) {
+    match rustix::fs::readlinkat(&descriptor, GAME_LINK_NAME, Vec::new()) {
         Ok(current) if current.as_bytes() == GAME_LINK_TARGET.as_bytes() => return Ok(false),
-        Ok(_) => rustix::fs::unlinkat(&descriptor, "Diablo II", rustix::fs::AtFlags::empty())?,
+        Ok(_) => rustix::fs::unlinkat(&descriptor, GAME_LINK_NAME, rustix::fs::AtFlags::empty())?,
         Err(rustix::io::Errno::NOENT) => {}
         Err(rustix::io::Errno::INVAL) => {
             return Err(io::Error::new(
@@ -111,7 +113,7 @@ pub(crate) fn link_game(root: &Directory) -> io::Result<bool> {
         }
         Err(error) => return Err(error.into()),
     }
-    rustix::fs::symlinkat(GAME_LINK_TARGET, &descriptor, "Diablo II")?;
+    rustix::fs::symlinkat(GAME_LINK_TARGET, &descriptor, GAME_LINK_NAME)?;
     descriptor.sync_all()?;
     Ok(true)
 }
@@ -128,6 +130,115 @@ pub(crate) fn prepare_game_location(root: &Directory, android: bool) -> io::Resu
     if link_game(root)? {
         eprintln!("pd2-launcher: the prefix's game folder links to {ANDROID_GAME_RELATIVE}");
     }
+    Ok(())
+}
+
+/// On the Android host (`android`), before Blizzard's Diablo II installer
+/// runs: its destination `C:\Program Files (x86)\Diablo II` must not exist,
+/// or the installer asks whether to continue over the folder and waits for
+/// an answer. So the prefix's link goes (the link only, never what it leads
+/// to), and so does the Managed game folder while it is empty; the installer
+/// then makes its own folder in the prefix, which
+/// [`adopt_installed_game`] moves out. Refused, with nothing changed: a real
+/// folder in the link's place (an installer run that did not finish left it;
+/// Start over removes it with the prefix), and a game folder with any entry.
+pub(crate) fn clear_installer_destination(root: &Directory, android: bool) -> io::Result<()> {
+    if !android {
+        return Ok(());
+    }
+    match root.open_directory(Path::new(ANDROID_GAME_RELATIVE)) {
+        Ok(folder) if folder.names()?.is_empty() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the game folder has entries already",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let folder = root.ensure_directory(Path::new(GAME_LINK_FOLDER))?;
+    let descriptor = folder.try_clone_file()?;
+    match rustix::fs::readlinkat(&descriptor, GAME_LINK_NAME, Vec::new()) {
+        Ok(_) => {
+            rustix::fs::unlinkat(&descriptor, GAME_LINK_NAME, rustix::fs::AtFlags::empty())?;
+            descriptor.sync_all()?;
+        }
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(rustix::io::Errno::INVAL) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the prefix holds a game folder that an installer run left",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    match root.remove_empty_directory(OsStr::new(ANDROID_GAME_RELATIVE)) {
+        Ok(()) => root.sync(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the prefix holds a real folder in the place of the game folder's
+/// link: on the Android host, what Blizzard's Diablo II installer made and
+/// [`adopt_installed_game`] has not moved out (a link, or nothing, is not).
+pub(crate) fn installer_folder_in_prefix(root: &Directory) -> bool {
+    rustix::fs::statat(
+        root.as_file(),
+        Path::new(GAME_RELATIVE),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .is_ok_and(|stat| {
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory
+    })
+}
+
+/// On the Android host (`android`), after Blizzard's Diablo II installer
+/// ended well: the folder it made in the prefix becomes the Managed game
+/// folder ([`adopt_as_game`]).
+pub(crate) fn adopt_installed_game(root: &Directory, android: bool) -> io::Result<()> {
+    if !android {
+        return Ok(());
+    }
+    if !installer_folder_in_prefix(root) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the installer made no game folder in the prefix",
+        ));
+    }
+    let parent = root.open_directory(Path::new(GAME_LINK_FOLDER))?;
+    let installed = parent.open_directory(Path::new(GAME_LINK_NAME))?;
+    adopt_as_game(root, &parent, OsStr::new(GAME_LINK_NAME), &installed)
+}
+
+/// On the Android host: the folder `name` of `parent` (opened as `source`,
+/// on the managed root's file system) becomes the Managed game folder by one
+/// rename, and the prefix's link leads to it ([`link_game`]). An empty game
+/// folder gives way first; one with entries refuses the move. The rename
+/// replaces nothing and is whole or not done: when it fails, the folder is
+/// where it was.
+pub(crate) fn adopt_as_game(
+    root: &Directory,
+    parent: &Directory,
+    name: &OsStr,
+    source: &Directory,
+) -> io::Result<()> {
+    let target = OsStr::new(ANDROID_GAME_RELATIVE);
+    match root.open_directory(Path::new(target)) {
+        Ok(folder) if folder.names()?.is_empty() => root.remove_empty_directory(target)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the game folder has entries already",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    parent.rename_directory_noreplace(name, source, root, target)?;
+    root.sync()?;
+    link_game(root)?;
     Ok(())
 }
 
@@ -1543,6 +1654,133 @@ pub(crate) mod tests {
         fs::create_dir_all(fixture.path().join("prefix/drive_c/Program Files (x86)")).unwrap();
         let root = Directory::open(fixture.path()).unwrap();
         (fixture, root)
+    }
+
+    /// What Blizzard's Diablo II installer leaves in the prefix: its own
+    /// folder with a file of the game.
+    fn installer_writes(fixture: &Path) -> PathBuf {
+        let installed = fixture.join(GAME_RELATIVE);
+        fs::create_dir(&installed).unwrap();
+        fs::write(installed.join("Game.exe"), b"game").unwrap();
+        installed
+    }
+
+    #[test]
+    fn before_diablo_iis_installer_its_destination_does_not_exist() {
+        let (fixture, root) = android_root();
+        // The setup made the link and the empty game folder.
+        prepare_game_location(&root, true).unwrap();
+        // The desktop's installer makes its folder in the prefix as before.
+        clear_installer_destination(&root, false).unwrap();
+        assert!(fixture.path().join(ANDROID_GAME_RELATIVE).is_dir());
+        clear_installer_destination(&root, true).unwrap();
+        assert!(fs::symlink_metadata(fixture.path().join(GAME_RELATIVE)).is_err());
+        assert!(fs::symlink_metadata(fixture.path().join(ANDROID_GAME_RELATIVE)).is_err());
+        assert!(!installer_folder_in_prefix(&root));
+        // A stop before the installer made its folder: the step runs again.
+        clear_installer_destination(&root, true).unwrap();
+        // A link that leads elsewhere goes as a link: what it leads to stays.
+        let elsewhere = fixture.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("kept"), b"kept").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, fixture.path().join(GAME_RELATIVE)).unwrap();
+        assert!(!installer_folder_in_prefix(&root));
+        clear_installer_destination(&root, true).unwrap();
+        assert!(fs::symlink_metadata(fixture.path().join(GAME_RELATIVE)).is_err());
+        assert_eq!(fs::read(elsewhere.join("kept")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn a_destination_that_is_not_free_refuses_the_installer_and_stays_as_it_is() {
+        // The folder of an installer run that did not finish.
+        let (fixture, root) = android_root();
+        let installed = installer_writes(fixture.path());
+        assert!(installer_folder_in_prefix(&root));
+        assert!(clear_installer_destination(&root, true).is_err());
+        assert_eq!(fs::read(installed.join("Game.exe")).unwrap(), b"game");
+        // A game folder with any entry, also only the link to the characters:
+        // the link in the prefix stays too.
+        let (fixture, root) = android_root();
+        prepare_game_location(&root, true).unwrap();
+        let characters = fixture.path().join("userdata");
+        fs::create_dir(&characters).unwrap();
+        let game = fixture.path().join(ANDROID_GAME_RELATIVE);
+        std::os::unix::fs::symlink(&characters, game.join("Save")).unwrap();
+        assert!(clear_installer_destination(&root, true).is_err());
+        assert!(fs::symlink_metadata(game.join("Save")).is_ok());
+        assert_eq!(
+            fs::read_link(fixture.path().join(GAME_RELATIVE)).unwrap(),
+            Path::new(GAME_LINK_TARGET)
+        );
+    }
+
+    #[test]
+    fn the_installed_diablo_ii_becomes_the_game_folder_by_one_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let (fixture, root) = android_root();
+        prepare_game_location(&root, true).unwrap();
+        clear_installer_destination(&root, true).unwrap();
+        // Nothing to adopt before the installer made its folder.
+        assert!(adopt_installed_game(&root, true).is_err());
+        let installed = installer_writes(fixture.path());
+        let inode = fs::metadata(&installed).unwrap().ino();
+        // The desktop's game folder is the installer's own.
+        adopt_installed_game(&root, false).unwrap();
+        assert!(installer_folder_in_prefix(&root));
+        adopt_installed_game(&root, true).unwrap();
+        let game = fixture.path().join(ANDROID_GAME_RELATIVE);
+        assert_eq!(fs::metadata(&game).unwrap().ino(), inode);
+        assert_eq!(fs::read(game.join("Game.exe")).unwrap(), b"game");
+        // Lord of Destruction's installer finds it through the link.
+        assert!(!installer_folder_in_prefix(&root));
+        assert_eq!(
+            fs::read_link(fixture.path().join(GAME_RELATIVE)).unwrap(),
+            Path::new(GAME_LINK_TARGET)
+        );
+        assert_eq!(
+            fs::read(fixture.path().join(GAME_RELATIVE).join("Game.exe")).unwrap(),
+            b"game"
+        );
+        prepare_game_location(&root, true).unwrap();
+    }
+
+    #[test]
+    fn an_installed_folder_that_cannot_move_stays_whole_in_the_prefix() {
+        let (fixture, root) = android_root();
+        let installed = installer_writes(fixture.path());
+        // A game folder with a file came in the meantime: the rename would
+        // replace it, so nothing moves and nothing is removed.
+        let game = fixture.path().join(ANDROID_GAME_RELATIVE);
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("other"), b"other").unwrap();
+        assert!(adopt_installed_game(&root, true).is_err());
+        assert_eq!(fs::read(installed.join("Game.exe")).unwrap(), b"game");
+        assert_eq!(fs::read(game.join("other")).unwrap(), b"other");
+        assert!(installer_folder_in_prefix(&root));
+        // The step that follows refuses it too: only Start over, which
+        // removes the prefix, resolves it.
+        assert!(clear_installer_destination(&root, true).is_err());
+        // A stop after the rename and before the link: the game is in the
+        // game folder, and the link is made again as before any program.
+        fs::remove_file(game.join("other")).unwrap();
+        let parent = root.open_directory(Path::new(GAME_LINK_FOLDER)).unwrap();
+        let opened = parent.open_directory(Path::new(GAME_LINK_NAME)).unwrap();
+        root.remove_empty_directory(OsStr::new(ANDROID_GAME_RELATIVE))
+            .unwrap();
+        parent
+            .rename_directory_noreplace(
+                OsStr::new(GAME_LINK_NAME),
+                &opened,
+                &root,
+                OsStr::new(ANDROID_GAME_RELATIVE),
+            )
+            .unwrap();
+        assert!(fs::symlink_metadata(fixture.path().join(GAME_RELATIVE)).is_err());
+        assert!(link_game(&root).unwrap());
+        assert_eq!(
+            fs::read(fixture.path().join(GAME_RELATIVE).join("Game.exe")).unwrap(),
+            b"game"
+        );
     }
 
     #[test]

@@ -221,6 +221,17 @@ sealed class Command {
      */
     @Serializable @SerialName("discard_downloads")
     data object DiscardDownloads : Command()
+
+    /**
+     * Check game files (the capability [com.pd2launcher.app.GameFileCheck.CAPABILITY]): the engine
+     * compares the game's files with the official ones and only reports ([Snapshot.gameFileCheck]).
+     */
+    @Serializable @SerialName("check_game_files")
+    data object CheckGameFiles : Command()
+
+    /** The player closed the result of Check game files: the snapshot has none from then on. */
+    @Serializable @SerialName("dismiss_game_file_check")
+    data object DismissGameFileCheck : Command()
 }
 
 @Serializable
@@ -410,6 +421,12 @@ data class Snapshot(
     val settings: Settings,
     @SerialName("download_sources") val downloadSources: List<DownloadSource>,
     val report: Report?,
+    /**
+     * Check game files: it runs, or its result until the player dismisses it. Absent (not null)
+     * when there is none, and always from an engine without the capability: the one snapshot
+     * field with a default, so the app decodes both.
+     */
+    @SerialName("game_file_check") val gameFileCheck: GameFileCheck? = null,
 )
 
 @Serializable
@@ -734,6 +751,58 @@ sealed class Report {
 
     @Serializable @SerialName("failed")
     data class Failed(val reason: String) : Report()
+}
+
+/** Check game files, while it runs and after: each game file is Good, Different or Missing; only the problems are listed. */
+@Serializable
+data class GameFileCheck(
+    val state: GameFileCheckState,
+    @SerialName("done_bytes") val doneBytes: Long,
+    @SerialName("total_bytes") val totalBytes: Long,
+    /** How many files the check compared. */
+    val checked: Long,
+    val good: Long,
+    val problems: List<GameFileProblem>,
+    /** Why the check failed; null otherwise. */
+    val reason: String?,
+    /**
+     * Whether the PD2 files were compared with PD2's current official manifest, which the engine
+     * fetches at each check. Null from an engine before the field: there the PD2 part was checked
+     * ([GameFileCheck.pd2Checked]); the one field of the check with a default, so the app decodes both.
+     */
+    val pd2: Pd2Check? = null,
+)
+
+@Serializable
+enum class Pd2Check {
+    @SerialName("current") CURRENT,
+
+    /** No manifest (no network): only the Diablo II and Lord of Destruction files were checked. */
+    @SerialName("not_checked") NOT_CHECKED,
+}
+
+@Serializable
+enum class GameFileCheckState {
+    @SerialName("running") RUNNING,
+    @SerialName("done") DONE,
+    @SerialName("failed") FAILED,
+}
+
+/** A game file that is not the official one: [path] in the game folder, with the part it belongs to. */
+@Serializable
+data class GameFileProblem(val part: GamePart, val path: String, val state: GameFileState)
+
+@Serializable
+enum class GamePart {
+    @SerialName("d2") D2,
+    @SerialName("lod") LOD,
+    @SerialName("pd2") PD2,
+}
+
+@Serializable
+enum class GameFileState {
+    @SerialName("different") DIFFERENT,
+    @SerialName("missing") MISSING,
 }
 
 /** A character a CD key may hold: the Launcher accepts ASCII letters, digits and `-`. */

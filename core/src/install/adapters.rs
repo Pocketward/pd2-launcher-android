@@ -228,7 +228,7 @@ const EXPANSION_TOME_SHA256: &str =
 /// rebuilt by `tools/build-sealed-helper.sh`.
 const VENDOR_UI_HELPER_SIZE: usize = 4_096;
 const VENDOR_UI_HELPER_SHA256: &str =
-    "ea405393bfe53f0c90a6ac264c02b53991515fb4ac2158d85886189e550998af";
+    "83cf6e313903accf71308a4ff25e8b7832edee22fbc3498c020505e876fb5f8c";
 const VENDOR_UI_HELPER_XZ_HEX: &str = include_str!("vendor_ui_helper.hex");
 /// Sealed Blizzard Downloader helper; source in
 /// `tools/downloader-ui-helper.c`, rebuilt by `tools/build-sealed-helper.sh`.
@@ -3611,6 +3611,35 @@ const VENDOR_HELPER_KEY_REJECTED: i32 = 22;
 /// The installer stayed at its main menu (its license or destination dialog
 /// was declined) instead of installing.
 const VENDOR_HELPER_INSTALLER_MENU: i32 = 23;
+/// The installer kept its main window disabled behind a window that the
+/// helper does not know, so nothing answered it.
+const VENDOR_HELPER_UNANSWERED_WINDOW: i32 = 24;
+
+/// Why Blizzard's installer did not install, from the exit status of its
+/// sealed UI helper (`code`; none when the helper reported none). The helper
+/// stays for the whole installation, so a window that the installer shows at
+/// any time ends the stage at once and not at [`INSTALL_TIMEOUT`]. The
+/// window's text never leaves the helper (it can name a key); the log names
+/// the window.
+fn vendor_helper_failure(code: Option<i32>) -> VendorFailure {
+    match code {
+        Some(VENDOR_HELPER_KEY_REJECTED) => VendorFailure::KeyRejected,
+        Some(VENDOR_HELPER_ERROR_DIALOG) => {
+            eprintln!(
+                "pd2-launcher: Blizzard's installer stopped at its window \"Installer\" (an error or a question that nothing answers); the step ends"
+            );
+            VendorFailure::ErrorDialog
+        }
+        Some(VENDOR_HELPER_UNANSWERED_WINDOW) => {
+            eprintln!(
+                "pd2-launcher: Blizzard's installer waited two minutes behind a window that nothing answers (not its license, destination or \"Installer\" window); the step ends"
+            );
+            VendorFailure::ErrorDialog
+        }
+        Some(VENDOR_HELPER_INSTALLER_MENU) => VendorFailure::InstallerMenu,
+        _ => VendorFailure::Install,
+    }
+}
 
 /// The last exit status a supervised UI helper reported, if any.
 #[derive(Clone)]
@@ -4570,26 +4599,12 @@ fn adopt_android_import(
         return Err(AdapterFailure::here());
     };
     let parent = Directory::open(parent).map_err(|_| AdapterFailure::here())?;
-    let root = paths.directory();
-    let target = OsStr::new(crate::game_folder::ANDROID_GAME_RELATIVE);
-    match root.open_directory(Path::new(target)) {
-        Ok(folder) if folder.names().is_ok_and(|names| names.is_empty()) => root
-            .remove_empty_directory(target)
-            .map_err(|_| AdapterFailure::here())?,
-        Ok(_) => {
-            eprintln!("pd2-launcher: the game folder has files already; the import stops");
-            return Err(AdapterFailure::here());
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(AdapterFailure::here()),
-    }
-    parent
-        .rename_directory_noreplace(name, source, root, target)
-        .map_err(|error| {
+    crate::game_folder::adopt_as_game(paths.directory(), &parent, name, source).map_err(
+        |error| {
             eprintln!("pd2-launcher: the copy did not move into the game folder: {error}");
             AdapterFailure::here()
-        })?;
-    crate::game_folder::link_game(root).map_err(|_| AdapterFailure::here())?;
+        },
+    )?;
     eprintln!("pd2-launcher: the imported copy is the game folder now");
     Ok(())
 }
@@ -5348,17 +5363,32 @@ impl InstallDriver for ProductionInstallDriver {
         if request.artifact().kind() != expected_kind {
             return Err(VendorFailure::Install);
         }
-        // Blizzard's installer installs into C:\Program Files (x86)\Diablo II:
-        // on the Android host's layout, the link to the game folder outside
-        // the prefix, and that folder.
-        crate::game_folder::prepare_game_location(
-            request.paths().directory(),
-            request.paths().android(),
-        )
-        .map_err(|error| {
-            eprintln!("pd2-launcher: the game folder's link was not made: {error}");
-            VendorFailure::Install
-        })?;
+        // Blizzard's installers install into C:\Program Files (x86)\Diablo II.
+        // On the Android host's layout Lord of Destruction's finds Diablo II
+        // there through the link to the game folder outside the prefix.
+        // Diablo II's must find no folder there (it asks about one that
+        // exists, and nothing answers): it makes its own in the prefix,
+        // which becomes the game folder once it ended well.
+        let root = request.paths().directory();
+        let android = request.paths().android();
+        match request.product() {
+            VendorProduct::BaseGame => {
+                crate::game_folder::clear_installer_destination(root, android).map_err(
+                    |error| {
+                        eprintln!(
+                            "pd2-launcher: Diablo II's installer did not run, its destination is not free: {error}"
+                        );
+                        VendorFailure::Install
+                    },
+                )?;
+            }
+            VendorProduct::Expansion => {
+                crate::game_folder::prepare_game_location(root, android).map_err(|error| {
+                    eprintln!("pd2-launcher: the game folder's link was not made: {error}");
+                    VendorFailure::Install
+                })?;
+            }
+        }
         let payload_directory =
             managed_complete_payload_directory(request.artifact(), request.paths())?;
         let downloaded;
@@ -5402,12 +5432,21 @@ impl InstallDriver for ProductionInstallDriver {
                     &helper_exit,
                 )
             })
-            .map_err(|_| match helper_exit.code() {
-                Some(VENDOR_HELPER_KEY_REJECTED) => VendorFailure::KeyRejected,
-                Some(VENDOR_HELPER_ERROR_DIALOG) => VendorFailure::ErrorDialog,
-                Some(VENDOR_HELPER_INSTALLER_MENU) => VendorFailure::InstallerMenu,
-                _ => VendorFailure::Install,
+            .map_err(|_| vendor_helper_failure(helper_exit.code()))?;
+        if request.product() == VendorProduct::BaseGame {
+            // The installer's own folder in the prefix is the game folder
+            // now, by one rename; when it does not move, it stays where the
+            // installer made it and the step fails (Start over resolves it).
+            crate::game_folder::adopt_installed_game(root, android).map_err(|error| {
+                eprintln!(
+                    "pd2-launcher: Diablo II is installed, but its folder did not move into the game folder: {error}"
+                );
+                VendorFailure::Install
             })?;
+            if android {
+                eprintln!("pd2-launcher: the installed Diablo II is the game folder now");
+            }
+        }
         if installer.path() != request.artifact().path() {
             // The payload installed; the prefix is quiet.
             remove_wrapper_downloads(request.paths())?;
@@ -7351,11 +7390,15 @@ mod tests {
         // menu left waiting (the license or destination dialog declined) is
         // clicked on "Install" up to three times before the license was
         // answered, and exits 23 once it keeps waiting (a minute after the
-        // last click, or ten minutes after the license was answered).
+        // last click, or ten minutes after the license was answered and
+        // before the destination dialog was). It stays for the whole
+        // installation, so the generic dialog ends the stage also after the
+        // destination dialog was answered; a main window that stays disabled
+        // for two minutes behind any other window exits 24.
         assert_eq!(VENDOR_UI_HELPER_SIZE, 4_096);
         assert_eq!(
             VENDOR_UI_HELPER_SHA256,
-            "ea405393bfe53f0c90a6ac264c02b53991515fb4ac2158d85886189e550998af"
+            "83cf6e313903accf71308a4ff25e8b7832edee22fbc3498c020505e876fb5f8c"
         );
         let mut helper = UiHelper::Vendor.sealed_file().unwrap();
         let mut bytes = Vec::new();
@@ -9295,6 +9338,24 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_nothing_answers_ends_the_stage_as_an_installer_error() {
+        // The helper's own results, each with its failure: the installer's
+        // generic window and a window that the helper does not know both end
+        // the stage as an installer error, never as a rejected key.
+        for (code, expected) in [
+            (Some(22), VendorFailure::KeyRejected),
+            (Some(20), VendorFailure::ErrorDialog),
+            (Some(24), VendorFailure::ErrorDialog),
+            (Some(23), VendorFailure::InstallerMenu),
+            (Some(21), VendorFailure::Install),
+            (Some(1), VendorFailure::Install),
+            (None, VendorFailure::Install),
+        ] {
+            assert_eq!(vendor_helper_failure(code), expected, "{code:?}");
+        }
+    }
+
+    #[test]
     fn the_vendor_helper_exit_status_says_which_error_dialog_ended_the_stage() {
         for (script, expected) in [
             (
@@ -9308,6 +9369,10 @@ mod tests {
             (
                 HelperScript::ExitsWith(23),
                 Some(VENDOR_HELPER_INSTALLER_MENU),
+            ),
+            (
+                HelperScript::ExitsWith(24),
+                Some(VENDOR_HELPER_UNANSWERED_WINDOW),
             ),
             (HelperScript::ExitsFailed, Some(1)),
             (HelperScript::ExitsOk, Some(0)),
@@ -12623,6 +12688,83 @@ mod tests {
                 Path::new(crate::game_folder::GAME_LINK_TARGET)
             );
         }
+    }
+
+    #[test]
+    fn on_android_diablo_iis_installer_finds_no_destination_and_lord_of_destructions_the_link() {
+        let (fixture, paths, lease) = android_layout_fixture();
+        let root = fixture.path();
+        let host = Arc::new(RecordingHost::default());
+        let driver = ProductionInstallDriver::new(host.clone()).on_android_host(true);
+        let control = OperationControl::default();
+        driver
+            .provision_runtime(&paths, None, PrefixArtifacts::default(), &lease, &control)
+            .unwrap();
+        let link = root.join(crate::game_folder::GAME_RELATIVE);
+        let game = root.join(crate::game_folder::ANDROID_GAME_RELATIVE);
+        assert!(fs::symlink_metadata(&link).is_ok() && game.is_dir());
+        let product_key = ProductKey::new("SECRET-PRODUCT-KEY-CANARY".to_owned()).unwrap();
+        let wrapper = verified_test_artifact(
+            ArtifactKind::BaseGameWrapper,
+            fixture.path().join("wrapper.exe"),
+        );
+        // The recording host downloads nothing, so the step ends before its
+        // installer; by then the destination is free for it.
+        let failure = driver
+            .install_vendor(
+                VendorInstallRequest {
+                    product: VendorProduct::BaseGame,
+                    artifact: &wrapper,
+                    paths: &paths,
+                    product_key: &product_key,
+                },
+                &lease,
+                &control,
+            )
+            .unwrap_err();
+        assert_eq!(failure, VendorFailure::PayloadIncomplete);
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(fs::symlink_metadata(&game).is_err());
+        // With the folder of an installer run that did not finish, no
+        // program runs at all.
+        fs::create_dir(&link).unwrap();
+        let before = host.requests.lock().unwrap().len();
+        let failure = driver
+            .install_vendor(
+                VendorInstallRequest {
+                    product: VendorProduct::BaseGame,
+                    artifact: &wrapper,
+                    paths: &paths,
+                    product_key: &product_key,
+                },
+                &lease,
+                &control,
+            )
+            .unwrap_err();
+        assert_eq!(failure, VendorFailure::Install);
+        assert_eq!(host.requests.lock().unwrap().len(), before);
+        fs::remove_dir(&link).unwrap();
+        // Lord of Destruction's installer installs into Diablo II's folder:
+        // the link and the game folder are there for it.
+        let wrapper = verified_test_artifact(
+            ArtifactKind::ExpansionWrapper,
+            fixture.path().join("lod-wrapper.exe"),
+        );
+        let _ = driver.install_vendor(
+            VendorInstallRequest {
+                product: VendorProduct::Expansion,
+                artifact: &wrapper,
+                paths: &paths,
+                product_key: &product_key,
+            },
+            &lease,
+            &control,
+        );
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new(crate::game_folder::GAME_LINK_TARGET)
+        );
+        assert!(game.is_dir());
     }
 
     #[test]

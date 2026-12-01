@@ -41,6 +41,8 @@ object Refusals {
         "download-not-permitted" -> R.string.refusal_download
         "engine-busy" -> R.string.refusal_engine_busy
         "service-unavailable", "engine-failed" -> R.string.refusal_engine_gone
+        "game-file-check-not-permitted" -> R.string.refusal_game_file_check
+        "game-file-check-running" -> R.string.refusal_game_file_check_running
         else -> null
     }
 }

@@ -310,6 +310,14 @@ impl CoordinatorBackend for ProductionBackend {
         self.ready()?.save_report()
     }
 
+    fn check_game_files(
+        &self,
+        stopped: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<crate::game_file_check::GameFileReport, BackendFailure> {
+        self.ready()?.check_game_files(stopped, progress)
+    }
+
     fn reveal_report(&self, path: &Path) -> bool {
         crate::report::reveal(path)
     }
@@ -2202,6 +2210,52 @@ impl ReadyBackend {
             ));
         }
         Ok(evidence)
+    }
+
+    /// Check game files in the recorded game folder against the reference
+    /// and PD2's current manifest, fetched from PD2's server as the update
+    /// check fetches it (also with the update checks off: the player asked
+    /// for this check). Nothing is written or accepted: the accepted
+    /// manifest and the update stay as they are. Without the current
+    /// manifest (no network, a server error, more than
+    /// [`crate::game_file_check::MANIFEST_WAIT`]), only Diablo II's and Lord
+    /// of Destruction's files. Read only, without a lease: the
+    /// coordinator starts no job while it runs.
+    fn check_game_files(
+        &self,
+        stopped: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<crate::game_file_check::GameFileReport, BackendFailure> {
+        let root = Directory::open(&self.paths.managed_root())
+            .map_err(|_| backend_failure("launcher-state-unavailable"))?;
+        let fetch = match (self.effective_sources(), self.update_layout(&root)) {
+            (Ok(sources), Ok(layout)) => Some((client_base(&sources), layout)),
+            _ => None,
+        };
+        let manifest = match fetch {
+            None => None,
+            Some((base, layout)) => crate::game_file_check::fetch_within(
+                move || {
+                    let mut source = SystemPd2Source::with_client_base(base).ok()?;
+                    let manifest = VerifiedUpdater::with_layout(layout, &mut source)
+                        .with_retry_policy(crate::network::RetryPolicy::once())
+                        .check()
+                        .ok()?;
+                    manifest.accepted().ok()
+                },
+                crate::game_file_check::MANIFEST_WAIT,
+                stopped,
+            )
+            .map_err(|_| backend_failure("game-file-check-stopped"))?,
+        };
+        crate::audit::with_game_tree(&root, |game| {
+            if !game.holds_an_entry() {
+                return Err(backend_failure("game-not-installed"));
+            }
+            crate::game_file_check::check(game, manifest.as_ref(), stopped, progress)
+                .map_err(|_| backend_failure("game-file-check-stopped"))
+        })
+        .map_err(|()| backend_failure("game-folder-unavailable"))?
     }
 
     /// Write the report archive into `logs/reports` (the newest

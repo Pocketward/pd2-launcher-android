@@ -27,7 +27,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -69,7 +68,7 @@ internal fun BoxScope.BindingPicker(
     val sheet = Modifier.align(Alignment.CenterEnd).width(SIDE_SHEET).fillMaxHeight()
     val current = controls.action(button, mouse)
     val first = remember { FocusRequester() }
-    LaunchedEffect(button, mouse) { runCatching { first.requestFocus() } }
+    InitialFocus(first, button, mouse)
     // The d-pad stays in the sheet: nothing behind the dim takes the focus.
     Column(
         sheet.windowInsetsPadding(WindowInsets.safeDrawing).padding(8.dp).clip(RowShape).background(Palette.Surface).border(1.dp, Palette.Rule, RowShape)

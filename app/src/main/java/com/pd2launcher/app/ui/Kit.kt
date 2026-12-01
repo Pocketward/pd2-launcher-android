@@ -73,6 +73,9 @@ import com.pd2launcher.app.Line
 import com.pd2launcher.app.R
 import com.pd2launcher.app.Tone
 import kotlin.math.max
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.composed
 
 /** The radius family: 8 dp controls, 12 dp rows and panels, pills for buttons. */
 val Small = RoundedCornerShape(8.dp)
@@ -100,6 +103,18 @@ fun toneColor(tone: Tone): Color = when (tone) {
 fun InitialFocus(requester: FocusRequester, vararg keys: Any?) {
     val mode = LocalInputModeManager.current.inputMode
     LaunchedEffect(mode, *keys) { runCatching { requester.requestFocus() } }
+}
+
+/**
+ * A dialog's panel or sheet over a dimmed screen: the d-pad cannot leave it, so nothing behind
+ * the dim takes the focus until the dialog closes.
+ */
+fun Modifier.holdsFocus(): Modifier = focusProperties { onExit = { cancelFocusChange() } }.focusGroup()
+
+/** The dim behind a dialog: it takes touches ([onTap]), never the focus. */
+fun Modifier.dim(alpha: Float = 0.55f, onTap: () -> Unit = {}): Modifier = composed {
+    background(Color.Black.copy(alpha = alpha)).focusProperties { canFocus = false }
+        .clickable(remember { MutableInteractionSource() }, null, onClick = onTap)
 }
 
 // ---------------------------------------------------------------- surface and type

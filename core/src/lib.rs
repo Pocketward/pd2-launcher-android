@@ -21,6 +21,7 @@ mod dev_build;
 mod diagnostics;
 mod domain;
 mod downloads;
+mod game_file_check;
 mod game_folder;
 mod game_language;
 mod in_place_drive;

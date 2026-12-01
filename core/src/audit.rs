@@ -140,6 +140,20 @@ impl<'a> GameTree<'a> {
         })
     }
 
+    /// Open `file` (as [`Self::path`] finds it) to read: beneath the tree,
+    /// without following a link, and only a regular file. A file that is
+    /// not there is `NotFound`.
+    pub(crate) fn open_regular(&self, file: &str) -> io::Result<File> {
+        let file = self.directory.open_beneath(
+            Path::new(&self.path(file)),
+            OFlags::RDONLY | OFlags::NONBLOCK,
+        )?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Ok(file)
+    }
+
     /// The path of `file` (such as `Game.exe` or `ProjectD2/d2gl.json`)
     /// below this tree's directory.
     fn path(&self, file: &str) -> String {
@@ -1088,6 +1102,11 @@ impl AcceptedClientManifest {
     pub(crate) fn digest_for(&self, path: &RelativeGamePath) -> Option<Md5Digest> {
         self.files.get(path).copied()
     }
+
+    /// Every file, ProjectD2-relative, with its digest, in path order.
+    pub(crate) fn files(&self) -> impl Iterator<Item = (&RelativeGamePath, Md5Digest)> {
+        self.files.iter().map(|(path, digest)| (path, *digest))
+    }
 }
 
 /// Returned when the accepted manifest is duplicate or lacks launch fixtures.
@@ -1563,10 +1582,15 @@ impl Auditor {
             _ => None,
         };
         // Beside a started base-game marker on the Android host (Start over
-        // writes one first), any entry of the game folder counts as written.
+        // writes one first), any entry of the game folder counts as written,
+        // and so does the folder that Blizzard's Diablo II installer makes
+        // in the prefix before it becomes the game folder.
         let game_entry = crate::android_host()
             && marker == MarkerState::Present(InterruptedStage::BaseGame)
-            && live_game.as_ref().is_some_and(GameTree::holds_an_entry);
+            && (live_game.as_ref().is_some_and(GameTree::holds_an_entry)
+                || managed_root
+                    .as_ref()
+                    .is_some_and(crate::game_folder::installer_folder_in_prefix));
         let installation_status =
             classify_installation(&checks, prefix_components.base, marker, game_entry);
         // The Android app has no window to show why: its log says it, once per changed result.
@@ -2876,7 +2900,7 @@ fn walk_project_files(
     Ok(())
 }
 
-fn is_known_protected(project_relative: &str) -> bool {
+pub(crate) fn is_known_protected(project_relative: &str) -> bool {
     PROTECTED_FILES.contains(&project_relative)
 }
 
@@ -2951,7 +2975,9 @@ fn android_audit_line(status: InstallationStatus, findings: &[AuditFinding]) -> 
 
 /// `game_entry`: on the Android host, beside a started base-game marker, the
 /// game folder holds an entry other than its `Save` link
-/// ([`GameTree::holds_an_entry`]); false elsewhere.
+/// ([`GameTree::holds_an_entry`]), or the prefix holds the folder of an
+/// installer run ([`crate::game_folder::installer_folder_in_prefix`]); false
+/// elsewhere.
 fn classify_installation(
     checks: &[CheckStatus; CHECK_COUNT],
     prefix_base: CheckStatus,

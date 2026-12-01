@@ -2,6 +2,8 @@ package com.pd2launcher.app
 
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * The CPUs of the slowest cluster: those whose highest frequency is the lowest of the device's
@@ -55,73 +57,60 @@ object LittleCores {
 }
 
 /**
- * The engine's start on the CPUs outside the little cores ([LittleCores.others]) through taskset,
- * so that the wineserver, Game.exe and every other program the engine starts inherit them, while
- * Xvfb stays on the little cores ([LittleCoresStart]). The game's main thread hands its work to its
- * other threads one item at a time, each a wineserver round trip and a wake-up of another thread;
- * with all of them on the fast cores a game entry's loading phase took 576 ms instead of 637 ms on
- * a phone with an SM6115 chip (5 entries each, 2026-11-13), with the same frame rate in town.
- * Firmware that refuses taskset's `sched_setaffinity` (issue #13) is found once per app process by
- * `taskset <mask> true` ([accepts]); the engine then starts as before.
+ * Programs started through taskset on a set of CPUs. The engine runs on the CPUs outside the
+ * little cores ([LittleCores.others]), so that the wineserver, Game.exe and every other program
+ * the engine starts inherit them; Xvfb runs on the little cores. The game's main thread hands its
+ * work to its other threads one item at a time, each a wineserver round trip and a wake-up of
+ * another thread; with all of them on the fast cores a game entry's loading phase took 576 ms
+ * instead of 637 ms on a phone with an SM6115 chip (5 entries each, 2026-11-13), with the same
+ * frame rate in town.
+ *
+ * Some firmware refuses taskset's own `sched_setaffinity` (issue #13, a Xiaomi POCO on HyperOS 3:
+ * "taskset: failed to set pid ...'s affinity: Operation not permitted", status 1), and the
+ * program never runs. `taskset <mask> true` finds that once for each mask and app process
+ * ([accepts]); a program then starts without taskset. A program that ends early through an
+ * accepted taskset failed on its own, and is not started again without it.
  */
-object EngineCores {
-    /** The result of [accepts] for this app process, once it ran. */
-    @Volatile private var checked: Boolean? = null
+object Taskset {
+    private val checked = ConcurrentHashMap<String, Boolean>()
+    /** The longest wait for one check. */
+    private const val CHECK_MS = 2_000L
 
     /**
-     * The engine's program and arguments: [command] (its program first) through taskset with
-     * [mask], or [command] as it is when there is no mask or taskset was refused.
+     * [command] (its program first) through taskset with [mask], or [command] as it is when there
+     * is no mask or taskset with it was refused.
      */
     fun command(mask: String?, accepted: Boolean, command: List<String>): Pair<String, List<String>> =
         if (mask != null && accepted) LittleCores.TASKSET to listOf("taskset", mask) + command
         else command.first() to command
 
-    /**
-     * Whether taskset with [mask] runs a program on this phone: [check] runs once per app process
-     * (`taskset <mask> true`, exit status 0), later calls give its result.
-     */
-    fun accepts(check: () -> Boolean): Boolean = checked ?: check().also { checked = it }
-}
-
-/**
- * A helper's start on the little cores through `taskset` (Xvfb, [GameEnvironment.start]), and
- * once more without it when that start ends before the helper is ready: some firmware refuses
- * taskset's own `sched_setaffinity` (issue #13, a Xiaomi POCO on HyperOS 3: "taskset: failed to
- * set pid ...'s affinity: Operation not permitted", status 1), and the helper never runs. After
- * that, every start goes without taskset for as long as this object lives (the app's process).
- */
-class LittleCoresStart {
-    /** Whether a start through taskset ended before its helper was ready. */
-    @Volatile var refused = false
-        private set
+    /** Whether taskset with [mask] runs a program here: [check] runs once per mask and app process. */
+    fun accepts(mask: String, check: (String) -> Boolean): Boolean = checked.getOrPut(mask) { check(mask) }
 
     /**
-     * [start] with [pinned] (taskset's program and argv; null: none) while taskset was not
-     * [refused], else with [direct]; [ready] waits until the process is ready and throws
-     * [EndedEarly] when it ended first. Gives the process that is ready.
+     * Whether `taskset <mask> true` ends with status 0 within [CHECK_MS]; [log] gets why not.
+     * [refusedForTest] (debug builds' switch, [SessionPaths.tasksetFailsForTest]) refuses it, as
+     * on that firmware.
      */
-    fun <P> start(
-        pinned: Pair<String, List<String>>?,
-        direct: Pair<String, List<String>>,
-        log: (String) -> Unit,
-        start: (String, List<String>) -> P,
-        ready: (P) -> Unit,
-    ): P {
-        if (pinned != null && !refused) {
-            val process = start(pinned.first, pinned.second)
-            try {
-                ready(process)
-                return process
-            } catch (error: EndedEarly) {
-                refused = true
-                log("taskset could not keep ${direct.second.first()} on the little cores (${error.message}): started without taskset, also for the rest of the session")
-            }
-        } else if (pinned != null) {
-            log("${direct.second.first()} starts without taskset: taskset failed earlier in this session")
+    fun runs(mask: String, refusedForTest: Boolean, log: (String) -> Unit): Boolean {
+        if (refusedForTest) {
+            log("taskset check: refused by the debug switch")
+            return false
         }
-        return start(direct.first, direct.second).also(ready)
+        return try {
+            val check = ProcessBuilder(LittleCores.TASKSET, mask, "/system/bin/true").redirectErrorStream(true).start()
+            val ended = check.waitFor(CHECK_MS, TimeUnit.MILLISECONDS)
+            if (!ended) check.destroyForcibly()
+            val output = check.inputStream.bufferedReader().readText().trim()
+            (ended && check.exitValue() == 0).also { ok ->
+                if (!ok) log("taskset check ($mask): ${if (ended) "status ${check.exitValue()}" else "no end in $CHECK_MS ms"}${if (output.isEmpty()) "" else ": $output"}")
+            }
+        } catch (error: IOException) {
+            log("taskset check ($mask): $error")
+            false
+        }
     }
 }
 
-/** A process ended before it was ready ([LittleCoresStart]). */
+/** A process ended before it was ready ([GameEnvironment.start]). */
 class EndedEarly(message: String) : IOException(message)

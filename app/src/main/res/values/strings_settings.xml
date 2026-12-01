@@ -44,7 +44,7 @@
     <string name="settings_driver_chip">Your graphics chip: %1$s.</string>
     <string name="settings_driver_chip_unknown">Your graphics chip: not known.</string>
     <string name="driver_app">App driver</string>
-    <string name="driver_app_body">The launcher\'s built-in optimized driver.</string>
+    <string name="driver_app_body">A custom driver, made and optimized specifically for PD2.</string>
     <string name="driver_app_none">The launcher has no driver for this graphics chip.</string>
     <string name="driver_phone">Phone driver</string>
     <string name="driver_phone_body">Your phone\'s built-in driver. It might not work.</string>

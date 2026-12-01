@@ -56,13 +56,14 @@ fun PhoneDriverDialog(onTryAnyway: () -> Unit, onClose: () -> Unit, forced: Bool
     InitialFocus(focus)
     val title = stringResource(if (newLauncherDriver) R.string.phone_driver_title_launcher else R.string.phone_driver_title)
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.55f)).clickable(remember { MutableInteractionSource() }, null) {})
+        Box(Modifier.matchParentSize().dim())
         Column(
             (if (phone) Modifier.align(Alignment.BottomCenter).fillMaxWidth() else Modifier.align(Alignment.Center).widthIn(max = 520.dp))
                 .windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp)
                 .clip(RowShape).background(Palette.Surface).border(1.dp, Palette.Rule, RowShape)
                 .padding(horizontal = 20.dp, vertical = 18.dp)
-                .semantics { paneTitle = title },
+                .semantics { paneTitle = title }
+                .holdsFocus(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {

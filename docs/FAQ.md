@@ -168,7 +168,15 @@ Yes. A USB or Bluetooth mouse moves the game's cursor. Its left, right and middl
 
 ### How do I paste a trade message into the chat?
 
-Use the clipboard of Android's keyboard. Android's keyboard types the text that you paste into the game, the same as when you type it yourself.
+The game reads Android's clipboard, as on a PC:
+
+1. In a different app, for example Discord or a browser, copy the message.
+2. Go back to the game and open the chat line: **Enter** on a keyboard, or Android's keyboard from the in-game menu.
+3. In the in-game menu, tap **Paste Text**. The menu closes and the message appears in the line. A right-click in the chat line (a two-finger tap with touch) or Ctrl+V on a keyboard works too.
+
+What the game copies goes to Android's clipboard too. To copy an item, put the pointer on it, then tap **Copy Item** in the in-game menu (or press Ctrl+C on a keyboard).
+
+You can also paste with the clipboard of Android's keyboard. Android's keyboard types the text that you paste into the game, the same as when you type it yourself.
 
 1. In a different app, for example Discord or a browser, copy the message.
 2. Go back to the game. In the in-game menu, tap **Keyboard**.
@@ -278,4 +286,4 @@ After the install, you can turn Play Protect and Auto Blocker on again. The name
 4. Attach the file to an [issue](https://github.com/Pocketward/pd2-launcher-android/issues). Write your device's model, its Android version and its GPU (the **Check** screen shows them), and what occurred.
 5. Turn off **Detailed logging**. While it is on, the logs fill up faster.
 
-**Share logs** and **Save logs** are also below an error on the **Check**, **Download** and **Install** screens. The logs contain no CD keys, but they can show your character names and network addresses.
+**Save logs** is also below an error on the **Check**, **Download** and **Install** screens, and on **Repair**. To send the logs, share the saved file. The logs contain no CD keys, but they can show your character names and network addresses.

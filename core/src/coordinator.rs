@@ -7,6 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel},
     },
     thread::{self, JoinHandle},
@@ -22,12 +23,13 @@ use crate::{
     persistence::SetupRecord,
     presentation::{
         ActiveJobView, AuthorizationView, Destination, DomainEvent, DownloadSourceView,
-        DownloadsView, EvidenceTone, EvidenceView, FexSettingView, FolderOpenView, GameFolderView,
-        GameNoticeView, GameView, GraphicsDriver, GraphicsProfile, HostView, ImportModeView,
-        InstallerMediaView, Intent, LaunchSettingsView, LocationView, OperationPhase,
-        OperationStatusView, OperationView, REQUEST_NOT_STARTED, ReportView, SavesPutAsideView,
-        SequencedEvent, ServiceEndpoint, SettingsChange, SetupStep, StepAffordance, StopResultView,
-        SystemContractView, UiSnapshot, human_bytes, human_duration, step_affordance,
+        DownloadsView, EvidenceTone, EvidenceView, FexSettingView, FolderOpenView,
+        GameFileCheckView, GameFolderView, GameNoticeView, GameView, GraphicsDriver,
+        GraphicsProfile, HostView, ImportModeView, InstallerMediaView, Intent, LaunchSettingsView,
+        LocationView, OperationPhase, OperationStatusView, OperationView, REQUEST_NOT_STARTED,
+        ReportView, SavesPutAsideView, SequencedEvent, ServiceEndpoint, SettingsChange, SetupStep,
+        StepAffordance, StopResultView, SystemContractView, UiSnapshot, human_bytes,
+        human_duration, step_affordance,
     },
     sources::DownloadArtifact,
 };
@@ -291,6 +293,17 @@ pub(crate) trait CoordinatorBackend: Send + Sync + 'static {
     fn diagnostics_evidence(&self) -> Result<Vec<EvidenceView>, BackendFailure>;
     /// Write the redacted report archive; its path.
     fn save_report(&self) -> Result<PathBuf, BackendFailure>;
+    /// Check game files: every file of the reference and the accepted
+    /// manifest, read only. `stopped` ends it early
+    /// (`game-file-check-stopped`); `progress` gets the bytes read and the
+    /// bytes to read.
+    fn check_game_files(
+        &self,
+        _stopped: &dyn Fn() -> bool,
+        _progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<crate::game_file_check::GameFileReport, BackendFailure> {
+        Err(BackendFailure::new("game-file-check-unavailable"))
+    }
     /// Show a saved report in the file manager; whether that worked.
     fn reveal_report(&self, _path: &std::path::Path) -> bool {
         false
@@ -332,6 +345,11 @@ enum Completion {
     },
     GameFolderOpened(bool),
     BackupOpened(bool),
+    GameFileCheckProgress {
+        done: u64,
+        total: u64,
+    },
+    GameFileCheckFinished(Result<crate::game_file_check::GameFileReport, BackendFailure>),
     MutationFinished {
         kind: MutationKind,
         result: Result<(), BackendFailure>,
@@ -453,6 +471,7 @@ fn service_loop<B: CoordinatorBackend>(
     loop {
         if control.try_recv().is_ok() && !shutdown_requested {
             coordinator.request_safe_stop(backend.as_ref());
+            coordinator.stop_game_file_check();
             shutdown_requested = true;
         }
 
@@ -524,6 +543,11 @@ struct Coordinator {
     /// The Launcher engine on the Android host: an update's progress is
     /// shown by bytes.
     android_host: bool,
+    /// Check game files runs: its stop flag. Nothing that changes the
+    /// installation, no game and no device check start meanwhile.
+    game_file_check: Option<Arc<AtomicBool>>,
+    /// The engine stops: no new check starts.
+    shutting_down: bool,
 }
 
 /// A smoothed bytes-per-second estimate for one file's byte progress in one
@@ -601,6 +625,8 @@ impl Coordinator {
             download_unfinished: false,
             byte_rate: ByteRate::default(),
             android_host: crate::android_host(),
+            game_file_check: None,
+            shutting_down: false,
         }
     }
 
@@ -679,6 +705,18 @@ impl Coordinator {
                 Intent::OpenOfficialLauncherConfirmed(strict, detailed) => (strict, detailed),
                 _ => (false, false),
             };
+        // The device check of a start runs no job, but it may start a
+        // Repair and it shows its own operation: not while the game files
+        // are checked.
+        if self.game_file_check.is_some()
+            && matches!(
+                intent,
+                Intent::CheckAgain | Intent::RetryLocation | Intent::ChooseFexSource(_)
+            )
+        {
+            self.publish_guard_failure("game-file-check-running");
+            return;
+        }
         match intent {
             Intent::SelectInstallerMedia(path) => {
                 if self.media_guard() {
@@ -1082,6 +1120,12 @@ impl Coordinator {
                 }
             }
             Intent::DismissReport => self.change_report(None),
+            Intent::CheckGameFiles => self.check_game_files(backend, completions),
+            Intent::DismissGameFileCheck => {
+                if self.game_file_check.is_none() {
+                    self.change_game_file_check(None);
+                }
+            }
             Intent::OpenGameFolder => {
                 let Some(folder) = crate::presentation::game_files_folder(&self.snapshot) else {
                     self.publish_guard_failure("game-folder-not-installed");
@@ -1157,6 +1201,40 @@ impl Coordinator {
             }
             Completion::BackupOpened(opened) => {
                 self.backup_opened(opened);
+                false
+            }
+            Completion::GameFileCheckProgress { done, total } => {
+                if self.game_file_check.is_some() {
+                    self.change_game_file_check(Some(GameFileCheckView::Running {
+                        done_bytes: done,
+                        total_bytes: total,
+                    }));
+                }
+                false
+            }
+            Completion::GameFileCheckFinished(result) => {
+                self.game_file_check = None;
+                let bytes = match self.snapshot.game_file_check() {
+                    Some(GameFileCheckView::Running { total_bytes, .. }) => *total_bytes,
+                    _ => 0,
+                };
+                self.change_game_file_check(Some(match result {
+                    Ok(crate::game_file_check::GameFileReport { files, pd2_checked }) => {
+                        let checked = u32::try_from(files.len()).unwrap_or(u32::MAX);
+                        let problems: Vec<_> = files
+                            .into_iter()
+                            .filter(|file| file.state != crate::game_file_check::FileState::Good)
+                            .collect();
+                        GameFileCheckView::Done {
+                            bytes,
+                            pd2_checked,
+                            checked,
+                            good: checked - problems.len() as u32,
+                            problems,
+                        }
+                    }
+                    Err(error) => GameFileCheckView::Failed(error.code()),
+                }));
                 false
             }
             Completion::UpdateChecked(result) => {
@@ -1403,6 +1481,12 @@ impl Coordinator {
             self.publish_guard_failure("mutation-already-active");
             return;
         }
+        if self.game_file_check.is_some() {
+            self.publish_guard_failure("game-file-check-running");
+            return;
+        }
+        // A job may change the files the last check looked at.
+        self.change_game_file_check(None);
         if kind != MutationKind::Download {
             // Keys wait only for a Download (the install that takes them has
             // taken them already).
@@ -1507,6 +1591,10 @@ impl Coordinator {
         strict_memory_order: bool,
         detailed_logging: bool,
     ) {
+        if self.game_file_check.is_some() {
+            self.publish_guard_failure("game-file-check-running");
+            return;
+        }
         if !self.play_guard() {
             self.publish_guard_failure("play-not-permitted");
             return;
@@ -2003,7 +2091,76 @@ impl Coordinator {
     }
 
     fn can_shutdown(&self) -> bool {
-        self.active_mutation.is_none() && self.snapshot.game() == GameView::Idle
+        self.active_mutation.is_none()
+            && self.snapshot.game() == GameView::Idle
+            && self.game_file_check.is_none()
+    }
+
+    /// Check game files in the background, read only. Permitted for an
+    /// installation that is Ready, NeedsRuntime, NeedsClient,
+    /// RepairRequired or Indeterminate whose game folder is available, while
+    /// no job and no game runs and the engine does not stop; a second press
+    /// while it runs does nothing. Progress comes at most once per percent.
+    fn check_game_files<B: CoordinatorBackend>(
+        &mut self,
+        backend: Arc<B>,
+        completions: Sender<Completion>,
+    ) {
+        if self.game_file_check.is_some() {
+            return;
+        }
+        if self.shutting_down
+            || self.active_mutation.is_some()
+            || self.snapshot.game() != GameView::Idle
+            || self.snapshot.game_folder_unavailable()
+            || !matches!(
+                self.snapshot.installation(),
+                InstallationStatus::Ready
+                    | InstallationStatus::NeedsRuntime
+                    | InstallationStatus::NeedsClient
+                    | InstallationStatus::RepairRequired
+                    | InstallationStatus::Indeterminate
+            )
+        {
+            self.publish_guard_failure("game-file-check-not-permitted");
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.game_file_check = Some(stop.clone());
+        self.change_game_file_check(Some(GameFileCheckView::Running {
+            done_bytes: 0,
+            total_bytes: 0,
+        }));
+        let progress_completions = completions.clone();
+        if spawn_named("pd2-game-file-check", move || {
+            let mut posted = None;
+            let result =
+                backend.check_game_files(&|| stop.load(Ordering::Relaxed), &mut |done, total| {
+                    let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                    if posted != Some((percent, total)) {
+                        posted = Some((percent, total));
+                        let _ = progress_completions
+                            .send(Completion::GameFileCheckProgress { done, total });
+                    }
+                });
+            let _ = completions.send(Completion::GameFileCheckFinished(result));
+        })
+        .is_err()
+        {
+            self.game_file_check = None;
+            self.change_game_file_check(Some(GameFileCheckView::Failed(
+                "background-worker-unavailable",
+            )));
+        }
+    }
+
+    /// The engine stops: a running check ends at its next read, and no new
+    /// one starts.
+    fn stop_game_file_check(&mut self) {
+        self.shutting_down = true;
+        if let Some(stop) = &self.game_file_check {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 
     fn apply_audit(&mut self, audit: BackendAudit) {
@@ -2313,6 +2470,13 @@ impl Coordinator {
         self.publish(DomainEvent::SettingsChanged(value));
     }
 
+    fn change_game_file_check(&mut self, value: Option<GameFileCheckView>) {
+        if self.snapshot.game_file_check() != value.as_ref() {
+            self.snapshot = self.snapshot.clone().with_game_file_check(value.clone());
+            self.publish(DomainEvent::GameFileCheckChanged(value));
+        }
+    }
+
     fn change_report(&mut self, value: Option<ReportView>) {
         if self.snapshot.report() != value.as_ref() {
             self.snapshot = self.snapshot.clone().with_report(value.clone());
@@ -2585,6 +2749,10 @@ mod tests {
             }
         }
 
+        fn released(&self) -> bool {
+            *self.state.0.lock().expect("gate")
+        }
+
         fn release(&self) {
             let (released, changed) = &*self.state;
             *released.lock().expect("gate") = true;
@@ -2664,6 +2832,9 @@ mod tests {
         install_gate: Gate,
         update_gate: Gate,
         official_launcher_gate: Gate,
+        game_file_check_gate: Gate,
+        /// The check's fetch of PD2's current manifest fails.
+        pd2_server_unreachable: std::sync::atomic::AtomicBool,
         changed: Condvar,
     }
 
@@ -2716,6 +2887,8 @@ mod tests {
                 install_gate: Gate::open(),
                 update_gate: Gate::open(),
                 official_launcher_gate: Gate::closed(),
+                game_file_check_gate: Gate::closed(),
+                pd2_server_unreachable: std::sync::atomic::AtomicBool::new(false),
                 changed: Condvar::new(),
             }
         }
@@ -3130,6 +3303,47 @@ mod tests {
             Ok(PathBuf::from(
                 "/reports/pd2-launcher-report-19700101T000000Z.tar.xz",
             ))
+        }
+
+        /// Half done until its gate opens: then one file of each state, the
+        /// PD2 one only when PD2's server answers.
+        fn check_game_files(
+            &self,
+            stopped: &dyn Fn() -> bool,
+            progress: &mut dyn FnMut(u64, u64),
+        ) -> Result<crate::game_file_check::GameFileReport, BackendFailure> {
+            use crate::game_file_check::{CheckedFile, FileState, GameFileReport, GamePart};
+            self.notify({
+                let mut state = self.state.lock().expect("fake state");
+                state.calls.push("check_game_files");
+                state
+            });
+            progress(50, 100);
+            while !self.game_file_check_gate.released() {
+                if stopped() {
+                    return Err(BackendFailure::new("game-file-check-stopped"));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            progress(100, 100);
+            let file = |part, path: &str, state| CheckedFile {
+                part,
+                path: path.to_owned(),
+                state,
+            };
+            let mut files = vec![
+                file(GamePart::D2, "Game.exe", FileState::Good),
+                file(GamePart::Lod, "d2char.mpq", FileState::Different),
+            ];
+            let pd2_checked = !self.pd2_server_unreachable.load(Ordering::Relaxed);
+            if pd2_checked {
+                files.push(file(
+                    GamePart::Pd2,
+                    "ProjectD2/Game.exe",
+                    FileState::Missing,
+                ));
+            }
+            Ok(GameFileReport { files, pd2_checked })
         }
 
         fn open_game_folder(&self, folder: &Path) -> bool {
@@ -4447,6 +4661,262 @@ mod tests {
             .send(Intent::DismissReport)
             .expect("dismiss");
         harness.wait_for(|snapshot| snapshot.report().is_none());
+    }
+
+    #[test]
+    fn check_game_files_reports_the_problems_and_holds_every_job_and_play_while_it_runs() {
+        use crate::game_file_check::{CheckedFile, FileState, GamePart};
+        let backend = Arc::new(FakeBackend::new(
+            [audit(InstallationStatus::Ready)],
+            UpdateStatus::UpToDate,
+        ));
+        let mut harness = Harness::start(backend.clone());
+        harness.wait_for(|snapshot| snapshot.update() == UpdateStatus::UpToDate);
+        harness.intents.send(Intent::CheckGameFiles).unwrap();
+        harness.wait_for(|snapshot| {
+            snapshot.game_file_check()
+                == Some(&GameFileCheckView::Running {
+                    done_bytes: 50,
+                    total_bytes: 100,
+                })
+        });
+        // A second press, and a dismiss, while it runs: nothing.
+        harness.intents.send(Intent::CheckGameFiles).unwrap();
+        harness.intents.send(Intent::DismissGameFileCheck).unwrap();
+        harness.intents.send(Intent::StartOver).unwrap();
+        assert_eq!(harness.next_refusal(), "game-file-check-running");
+        harness
+            .intents
+            .send(Intent::LaunchGame(
+                GraphicsDriver::Standard,
+                None,
+                false,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(harness.next_refusal(), "game-file-check-running");
+        harness
+            .intents
+            .send(Intent::OpenOfficialLauncherConfirmed(false, false))
+            .unwrap();
+        assert_eq!(harness.next_refusal(), "game-file-check-running");
+        // No device check either: it may start a Repair.
+        let audits = backend
+            .calls()
+            .iter()
+            .filter(|call| **call == "audit")
+            .count();
+        for intent in [
+            Intent::CheckAgain,
+            Intent::RetryLocation,
+            Intent::ChooseFexSource(crate::presentation::FexSourceView::Device),
+        ] {
+            harness.intents.send(intent).unwrap();
+            assert_eq!(harness.next_refusal(), "game-file-check-running");
+        }
+        assert_eq!(
+            backend
+                .calls()
+                .iter()
+                .filter(|call| **call == "audit")
+                .count(),
+            audits
+        );
+        assert!(harness.reducer.snapshot().game_file_check().is_some());
+        let calls = backend.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| **call == "check_game_files")
+                .count(),
+            1
+        );
+        assert!(!calls.contains(&"reset") && !calls.contains(&"launch-game"));
+
+        backend.game_file_check_gate.release();
+        let done = harness.wait_for(|snapshot| {
+            matches!(
+                snapshot.game_file_check(),
+                Some(GameFileCheckView::Done { .. })
+            )
+        });
+        assert_eq!(
+            done.game_file_check(),
+            Some(&GameFileCheckView::Done {
+                bytes: 100,
+                pd2_checked: true,
+                checked: 3,
+                good: 1,
+                problems: vec![
+                    CheckedFile {
+                        part: GamePart::Lod,
+                        path: "d2char.mpq".to_owned(),
+                        state: FileState::Different,
+                    },
+                    CheckedFile {
+                        part: GamePart::Pd2,
+                        path: "ProjectD2/Game.exe".to_owned(),
+                        state: FileState::Missing,
+                    },
+                ],
+            })
+        );
+        harness.intents.send(Intent::DismissGameFileCheck).unwrap();
+        harness.wait_for(|snapshot| snapshot.game_file_check().is_none());
+
+        // A job that starts clears the last result.
+        harness.intents.send(Intent::CheckGameFiles).unwrap();
+        harness.wait_for(|snapshot| {
+            matches!(
+                snapshot.game_file_check(),
+                Some(GameFileCheckView::Done { .. })
+            )
+        });
+        harness.intents.send(Intent::StartOver).unwrap();
+        harness.wait_for(|snapshot| snapshot.game_file_check().is_none());
+        wait_for_calls(&backend, "reset", 1);
+    }
+
+    #[test]
+    fn check_game_files_is_refused_before_the_game_is_installed_or_while_it_runs() {
+        let backend = Arc::new(FakeBackend::new(
+            [audit(InstallationStatus::NeedsBaseGame)],
+            UpdateStatus::UpToDate,
+        ));
+        let mut harness = Harness::start(backend.clone());
+        harness.wait_for(|snapshot| snapshot.installation() == InstallationStatus::NeedsBaseGame);
+        harness.intents.send(Intent::CheckGameFiles).unwrap();
+        assert_eq!(harness.next_refusal(), "game-file-check-not-permitted");
+
+        let backend = Arc::new(FakeBackend::new(
+            [audit(InstallationStatus::Ready)],
+            UpdateStatus::UpToDate,
+        ));
+        let mut harness = Harness::start(backend.clone());
+        harness.wait_for(|snapshot| snapshot.update() == UpdateStatus::UpToDate);
+        harness
+            .intents
+            .send(Intent::LaunchGame(
+                GraphicsDriver::Standard,
+                None,
+                false,
+                false,
+            ))
+            .unwrap();
+        harness.wait_for(|snapshot| snapshot.game() == GameView::Running);
+        harness.intents.send(Intent::CheckGameFiles).unwrap();
+        assert_eq!(harness.next_refusal(), "game-file-check-not-permitted");
+        assert!(!backend.calls().contains(&"check_game_files"));
+    }
+
+    #[test]
+    fn check_game_files_runs_for_an_installation_that_needs_repair() {
+        let backend = Arc::new(FakeBackend::new(
+            [audit(InstallationStatus::Indeterminate)],
+            UpdateStatus::UpToDate,
+        ));
+        let mut harness = Harness::start(backend.clone());
+        harness.wait_for(|snapshot| snapshot.installation() == InstallationStatus::Indeterminate);
+        harness.intents.send(Intent::CheckGameFiles).unwrap();
+        harness.wait_for(|snapshot| {
+            matches!(
+                snapshot.game_file_check(),
+                Some(GameFileCheckView::Running { .. })
+            )
+        });
+        backend.game_file_check_gate.release();
+        harness.wait_for(|snapshot| {
+            matches!(
+                snapshot.game_file_check(),
+                Some(GameFileCheckView::Done { .. })
+            )
+        });
+    }
+
+    #[test]
+    fn without_pd2s_server_the_check_reports_diablo_ii_and_lord_of_destruction() {
+        use crate::game_file_check::{CheckedFile, FileState, GamePart};
+        let backend = Arc::new(FakeBackend::new(
+            [audit(InstallationStatus::Ready)],
+            UpdateStatus::UpToDate,
+        ));
+        backend
+            .pd2_server_unreachable
+            .store(true, Ordering::Relaxed);
+        backend.game_file_check_gate.release();
+        let mut harness = Harness::start(backend.clone());
+        harness.wait_for(|snapshot| snapshot.update() == UpdateStatus::UpToDate);
+        harness.intents.send(Intent::CheckGameFiles).unwrap();
+        let done = harness.wait_for(|snapshot| {
+            matches!(
+                snapshot.game_file_check(),
+                Some(GameFileCheckView::Done { .. })
+            )
+        });
+        assert_eq!(
+            done.game_file_check(),
+            Some(&GameFileCheckView::Done {
+                bytes: 100,
+                pd2_checked: false,
+                checked: 2,
+                good: 1,
+                problems: vec![CheckedFile {
+                    part: GamePart::Lod,
+                    path: "d2char.mpq".to_owned(),
+                    state: FileState::Different,
+                }],
+            })
+        );
+        // The update state stays as it was.
+        assert_eq!(done.update(), UpdateStatus::UpToDate);
+    }
+
+    #[test]
+    fn no_game_file_check_starts_once_the_engine_stops() {
+        let backend = Arc::new(FakeBackend::new(
+            [audit(InstallationStatus::Ready)],
+            UpdateStatus::UpToDate,
+        ));
+        let (events, _receiver) = sync_channel(64);
+        let (completions, _completion_receiver) = channel();
+        let mut coordinator = Coordinator::new(events);
+        coordinator.apply_audit(audit(InstallationStatus::Ready));
+        coordinator.stop_game_file_check();
+        coordinator.handle_intent(Intent::CheckGameFiles, backend.clone(), completions);
+        assert!(coordinator.game_file_check.is_none());
+        assert!(coordinator.can_shutdown());
+        assert!(!backend.calls().contains(&"check_game_files"));
+    }
+
+    #[test]
+    fn shutdown_stops_a_running_game_file_check() {
+        let backend = Arc::new(FakeBackend::new(
+            [audit(InstallationStatus::Ready)],
+            UpdateStatus::UpToDate,
+        ));
+        let mut harness = Harness::start(backend.clone());
+        harness.wait_for(|snapshot| snapshot.update() == UpdateStatus::UpToDate);
+        harness.intents.send(Intent::CheckGameFiles).unwrap();
+        harness.wait_for(|snapshot| {
+            matches!(
+                snapshot.game_file_check(),
+                Some(GameFileCheckView::Running {
+                    total_bytes: 100,
+                    ..
+                })
+            )
+        });
+        // The gate stays closed: only the stop ends the check.
+        let runtime = harness.runtime;
+        let (stopped_sender, stopped_receiver) = std::sync::mpsc::sync_channel(1);
+        let shutdown = thread::spawn(move || {
+            drop(runtime);
+            let _ = stopped_sender.send(());
+        });
+        let stopped = stopped_receiver.recv_timeout(WAIT).is_ok();
+        backend.game_file_check_gate.release();
+        shutdown.join().expect("shutdown worker");
+        assert!(stopped);
     }
 
     #[test]

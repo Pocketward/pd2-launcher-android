@@ -18,7 +18,7 @@ class SessionPaths(val data: String) {
     /** The guard file of the Vulkan driver probe ([VulkanDriverProbe]): there while a probe runs, or after one that did not finish. */
     val vulkanProbeMarker = File(files, "vulkan-driver-probe.marker")
 
-    /** The engine's own diagnostics (its activity log and job history), which Share logs and Save logs pack ([LogShare]). */
+    /** The engine's own diagnostics (its activity log and job history), which Save logs packs ([LogShare]). */
     val engineDiagnostics = File(launcherHome, "logs/diagnostics")
     val userlandRoot = File(files, "userland")
     /** The path every userland program runs from: the unpack rewrites the userland for it ([Relocation]). */
@@ -50,6 +50,11 @@ class SessionPaths(val data: String) {
      */
     val presentSocket = File(runtimeDir, "present.sock")
     /**
+     * The X screen's socket ([XSocket]): the app binds it and Xvfb listens on it; its path is
+     * the DISPLAY of every X client (the engine and its Wine processes, x-input-relay).
+     */
+    val xSocket = File(runtimeDir, "X0")
+    /**
      * The bytes this app has received (Android's count for its user, which Blizzard's downloader
      * under Wine shares), written by the session service while a job downloads or installs
      * ([ReceivedBytes]); the engine reads it as `PD2_RECEIVED_BYTES_FILE` ([engineEnvironment]),
@@ -78,7 +83,7 @@ class SessionPaths(val data: String) {
      */
     val systemFonts = File(runtimeDir, "system-fonts")
     /** The Unix sockets the session binds below [data]: their paths must fit `sun_path`. */
-    val sockets: List<File> get() = listOf(presentSocket, vtestSocket)
+    val sockets: List<File> get() = listOf(presentSocket, vtestSocket, xSocket)
 
     /** The Launcher's managed root, `<launcher home>/game`. */
     val managedRoot = File(launcherHome, "game")
@@ -114,9 +119,9 @@ class SessionPaths(val data: String) {
     val emptyDnsForTest = File(files, "debug-empty-dns")
 
     /**
-     * Debug builds only: with this file the start of Xvfb through taskset fails at once, as on
-     * firmware that refuses taskset's affinity (issue #13); Xvfb then starts without taskset
-     * ([LittleCoresStart]). Read at each start of the game environment while taskset was not refused.
+     * Debug builds only: with this file the check of taskset fails, as on firmware that refuses
+     * taskset's affinity (issue #13); the engine and Xvfb then start without taskset ([Taskset]).
+     * Read at the first check of each mask in the app's process.
      */
     val tasksetFailsForTest = File(files, "debug-taskset-fails")
 

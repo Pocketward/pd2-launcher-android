@@ -3,6 +3,8 @@
     <!-- Settings → Game → Loot filters: the Loot filters page (LootFiltersPage.kt). -->
     <string name="loot_title">Loot filters</string>
     <string name="loot_help">What is a loot filter?</string>
+    <!-- Hiim's Filter Forge compare page (LootFilters.COMPARE_URL). -->
+    <string name="loot_compare">Preview and compare</string>
     <string name="loot_own">Your files</string>
     <string name="loot_add">Add a file</string>
     <string name="loot_in_use_tag">In use</string>
@@ -35,6 +37,7 @@
     <string name="loot_section_authors">PD2\'s authors</string>
     <string name="loot_no_filter">No filter chosen</string>
     <string name="loot_help_body">PD2\'s loot filter page, in your browser.</string>
+    <string name="loot_compare_body">Hiim\'s Filter Forge, in your browser.</string>
     <string name="loot_opens_browser">%1$s, opens in your browser</string>
     <plurals name="loot_own_count">
         <item quantity="one">%1$d file</item>

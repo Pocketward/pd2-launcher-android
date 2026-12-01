@@ -4898,6 +4898,46 @@ mod tests {
         assert!(!android_app_makes_the_prefix_again(&root_path));
     }
 
+    /// Blizzard's Diablo II installer writes its own folder in the prefix
+    /// (`game_folder::clear_installer_destination`), which becomes the game
+    /// folder only when the installer ended well. A stop or a failure before
+    /// that leaves the folder in the prefix beside the started base-game
+    /// marker, which the audit reads as an interrupted step
+    /// (`game_folder::installer_folder_in_prefix`); Start over removes it
+    /// with the prefix, and the next install finds its destination free.
+    #[test]
+    fn on_android_start_over_removes_the_folder_of_an_installer_run_that_did_not_finish() {
+        use crate::stage_marker::{MarkerState, read};
+        let fixture = TempDir::new().unwrap();
+        let root_path = fixture.path().join("managed");
+        fs::create_dir_all(root_path.join("prefix/drive_c/Program Files (x86)")).unwrap();
+        fs::write(root_path.join(".pd2launcher.lock"), b"").unwrap();
+        let root = Directory::open(&root_path).unwrap();
+        let lease = root.open_file(Path::new(".pd2launcher.lock")).unwrap();
+        crate::game_folder::prepare_game_location(&root, true).unwrap();
+        crate::stage_marker::write(&root, InterruptedStage::BaseGame).unwrap();
+        crate::game_folder::clear_installer_destination(&root, true).unwrap();
+        let installed = root_path.join(crate::game_folder::GAME_RELATIVE);
+        fs::create_dir(&installed).unwrap();
+        fs::write(installed.join("d2data.mpq.temp"), b"").unwrap();
+        assert!(crate::game_folder::installer_folder_in_prefix(&root));
+        assert_eq!(
+            read(&root),
+            MarkerState::Present(InterruptedStage::BaseGame)
+        );
+        // The same step again is refused: nothing answers the installer's
+        // question about a folder that exists.
+        assert!(crate::game_folder::clear_installer_destination(&root, true).is_err());
+        reset_managed_installation_on(&root, &lease, true).unwrap();
+        assert!(fs::symlink_metadata(root_path.join("prefix")).is_err());
+        assert_eq!(read(&root), MarkerState::Absent);
+        // The next install: the setup's link and folder, then a free destination.
+        fs::create_dir_all(root_path.join("prefix/drive_c/Program Files (x86)")).unwrap();
+        crate::game_folder::prepare_game_location(&root, true).unwrap();
+        crate::game_folder::clear_installer_destination(&root, true).unwrap();
+        assert!(!crate::game_folder::installer_folder_in_prefix(&root));
+    }
+
     #[test]
     fn on_android_the_prefix_is_made_again_only_for_the_other_template_and_no_game() {
         use crate::runtime::PrefixTemplate;

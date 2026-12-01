@@ -5,6 +5,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Box
@@ -36,10 +37,17 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
@@ -212,10 +220,16 @@ fun FlowShell(
         if (refusal != null) RefusalBanner(refusal)
         content()
     }
+    // Each pane's content, which Up from a pill enters ([Pane]'s pillsUp).
+    val leftFocus = remember { FocusRequester() }
+    val rightFocus = remember { FocusRequester() }
     Column(Modifier.fillMaxSize().background(Palette.Background).windowInsetsPadding(WindowInsets.safeDrawing)) {
         if (!typing) Header(step, failed, busy, progress, phone)
         if (phone) {
-            Pane(start, end, corners, Modifier.weight(1f).fillMaxWidth(), horizontal = 20.dp, top = 16.dp, bottom = 16.dp) {
+            Pane(
+                start, end, corners, Modifier.weight(1f).fillMaxWidth(), horizontal = 20.dp, top = 16.dp, bottom = 16.dp,
+                contentFocus = leftFocus, pillsUp = listOf(leftFocus),
+            ) {
                 words()
                 lead?.let {
                     Spacer(Modifier.height(16.dp))
@@ -226,7 +240,11 @@ fun FlowShell(
             }
         } else {
             Row(Modifier.weight(1f).fillMaxWidth()) {
-                Pane(start, null, corners, Modifier.weight(0.44f).fillMaxHeight(), horizontal = 20.dp, top = 20.dp, bottom = 16.dp) {
+                // The left pane often holds only words: its pill goes up into the evidence then.
+                Pane(
+                    start, null, corners, Modifier.weight(0.44f).fillMaxHeight(), horizontal = 20.dp, top = 20.dp, bottom = 16.dp,
+                    contentFocus = leftFocus, pillsUp = listOf(leftFocus, rightFocus),
+                ) {
                     words()
                     lead?.let {
                         Spacer(Modifier.height(20.dp))
@@ -234,7 +252,10 @@ fun FlowShell(
                     }
                 }
                 Rule(Modifier.fillMaxHeight().padding(vertical = 16.dp), vertical = true)
-                Pane(null, end, corners, Modifier.weight(0.56f).fillMaxHeight(), horizontal = 16.dp, top = 8.dp, bottom = 8.dp, content = body)
+                Pane(
+                    null, end, corners, Modifier.weight(0.56f).fillMaxHeight(), horizontal = 16.dp, top = 8.dp, bottom = 8.dp,
+                    contentFocus = rightFocus, pillsUp = listOf(rightFocus), content = body,
+                )
             }
         }
     }
@@ -320,15 +341,24 @@ private fun Pane(
     horizontal: Dp,
     top: Dp,
     bottom: Dp,
+    contentFocus: FocusRequester,
+    pillsUp: List<FocusRequester>,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val pills = start != null || end != null
     val density = LocalDensity.current
+    // Up from a pill enters the first of [pillsUp] that has a stop, from below (its lowest stop).
+    // Compose's own search finds nothing there: the scroll area, a focus group, runs under the
+    // pills to the pane's bottom, so it is not above them.
+    val upFromPills = Modifier.onPreviewKeyEvent { event ->
+        event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp &&
+            pillsUp.any { runCatching { it.requestFocus(FocusDirection.Up) }.getOrDefault(false) }
+    }
     Box(modifier) {
         val spec = if (pills) remember(corners, density) { ClearOfPills(with(density) { corners.phantom.toPx() }) } else LocalBringIntoViewSpec.current
         CompositionLocalProvider(LocalBringIntoViewSpec provides spec) {
             Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                Modifier.fillMaxSize().focusRequester(contentFocus).focusGroup().verticalScroll(rememberScrollState())
                     .padding(start = horizontal, end = horizontal, top = top, bottom = if (pills) corners.phantom else bottom),
                 content = content,
             )
@@ -346,7 +376,8 @@ private fun Pane(
                 ),
             )
             Row(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = horizontal, end = horizontal, bottom = corners.margin),
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = horizontal, end = horizontal, bottom = corners.margin)
+                    .then(upFromPills),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 start?.invoke()

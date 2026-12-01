@@ -5,7 +5,7 @@ import java.util.Locale
 import java.util.TimeZone
 
 /**
- * Facts about the device for `device.txt` (Share logs, Save logs) that a report about speed or a
+ * Facts about the device for `device.txt` (Save logs) that a report about speed or a
  * crash needs: the CPU's cores, their highest frequencies and features, the memory, and the time
  * zone, so a log's local times can be read as UTC. Each reads its file and gives the words; a file
  * that cannot be read gives "unknown".

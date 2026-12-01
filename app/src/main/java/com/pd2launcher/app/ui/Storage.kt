@@ -117,12 +117,13 @@ fun DownloadsNotice(notice: InstallerDownloads.Notice, onRemove: () -> Unit, onL
     val focus = remember { FocusRequester() }
     InitialFocus(focus)
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.55f)).clickable(remember { MutableInteractionSource() }, null) {})
+        Box(Modifier.matchParentSize().dim())
         Column(
             (if (phone) Modifier.align(Alignment.BottomCenter).fillMaxWidth() else Modifier.align(Alignment.Center).widthIn(max = 460.dp))
                 .windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp)
                 .clip(RowShape).background(Palette.Surface).border(1.dp, Palette.Rule, RowShape)
-                .padding(horizontal = 20.dp, vertical = 18.dp),
+                .padding(horizontal = 20.dp, vertical = 18.dp)
+                .holdsFocus(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             GroupLabel(stringResource(R.string.settings_section_storage))

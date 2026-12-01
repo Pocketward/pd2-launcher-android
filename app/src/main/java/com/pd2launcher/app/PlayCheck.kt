@@ -36,6 +36,13 @@ object PlayCheck {
         LOOT_FILTER,
     }
 
+    /**
+     * What follows a check that found no new version, or an update that succeeded: the game starts
+     * (a press of Play), or Check game files runs (the official PD2 of an import, [ImportQuestion]:
+     * its files compare with PD2's newest ones, so the update comes first, without the question).
+     */
+    enum class Goal { START_GAME, CHECK_FILES }
+
     /** Where a press of Play stands, from the press until the game starts or Play shows again. */
     sealed interface State {
         /**
@@ -50,6 +57,7 @@ object PlayCheck {
             val before: Update? = null,
             val audit: Boolean = false,
             val checking: Boolean = false,
+            val goal: Goal = Goal.START_GAME,
         ) : State
 
         /** The check found a new version: the question shows. */
@@ -59,7 +67,13 @@ object PlayCheck {
          * The player chose Update ([seq], sent at [sentAt]); [seen]: its job showed. The game starts
          * when it succeeds.
          */
-        data class Updating(val seq: Long, val sentAt: Long, val seen: Boolean = false, val afterSnapshot: Long = -1) : State
+        data class Updating(
+            val seq: Long,
+            val sentAt: Long,
+            val seen: Boolean = false,
+            val afterSnapshot: Long = -1,
+            val goal: Goal = Goal.START_GAME,
+        ) : State
 
         /** The game starts now; [note] says why without the check's answer. */
         data class Starting(val note: Note?) : State

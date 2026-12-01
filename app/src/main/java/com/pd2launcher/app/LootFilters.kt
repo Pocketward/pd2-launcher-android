@@ -21,6 +21,9 @@ object LootFilters {
     /** "What is a loot filter?": PD2's loot filter page, as the official launcher's Help. */
     const val HELP_URL = "https://github.com/Project-Diablo-2/LootFilters"
 
+    /** "Preview and compare": Hiim's Filter Forge shows what each community filter does with the same drops, side by side (owner, 2026-11-24). */
+    const val COMPARE_URL = "https://maaaaaarrk.github.io/FilterForge/compare.html"
+
     /** Each list (the authors, an author's filters) is read from GitHub at most once in this time (owner, 2026-11-05). */
     const val READ_EVERY_MS = 60_000L
 

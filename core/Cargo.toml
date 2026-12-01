@@ -15,6 +15,11 @@ backhand = { version = "=0.25.5", default-features = false, features = ["zstd"] 
 zstd = { version = "=0.13.3", default-features = false }
 command-fds = "=0.3.3"
 gpui-kit = { version = "=0.6.6", optional = true }
+# The C zlib, built from libz-sys's bundled source (never the system's): the
+# installer writes the archive members it adds with zlib's own deflate, so
+# they are byte for byte what Blizzard's installer writes (src/blizzard/mpq.rs).
+flate2 = { version = "=1.1.10", default-features = false, features = ["zlib"] }
+libz-sys = { version = "=1.1.32", default-features = false, features = ["libc", "static"] }
 md-5 = "=0.10.6"
 miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
 roxmltree = "=0.20.0"

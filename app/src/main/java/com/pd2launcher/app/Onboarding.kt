@@ -459,10 +459,19 @@ object Onboarding {
     }
 
     /**
-     * Repair shows Share logs and Save logs for an installed game ([record]): held on screen (its
+     * Repair shows Save logs for an installed game ([record]): held on screen (its
      * Back leaves the app), opened from Play, and through Check again alike.
      */
     fun repairLinks(record: SetupRecord): Boolean = record == SetupRecord.INSTALLED
+
+    /**
+     * The downloads serve the installer chosen now, by the engine's own rule for Install: they are
+     * complete, and they hold Blizzard's installers unless a usable folder brings the game.
+     * Downloads made for a folder ([Downloads.installers] false) stay complete after Start over,
+     * but they do not serve Fast download or Blizzard's installers: Download runs again for those.
+     */
+    fun downloadsServe(snapshot: Snapshot): Boolean = snapshot.downloads.complete &&
+        (snapshot.downloads.installers || (snapshot.installer as? Installer.Existing)?.let { it.problem == null } == true)
 
     /** Step 3, Download, from the engine's snapshot. */
     fun download(session: SessionStatus): Screen.Download {
@@ -476,7 +485,7 @@ object Onboarding {
             snapshot == null || session.engine != SessionStatus.Engine.CONNECTED -> DownloadState.WAITING
             operation?.status == OperationStatus.SAFE_STOPPING -> DownloadState.STOPPING
             operation != null && operation.status in RUNNING -> DownloadState.RUNNING
-            snapshot.downloads.complete -> DownloadState.DONE
+            downloadsServe(snapshot) -> DownloadState.DONE
             operation?.status == OperationStatus.CANCELLED || snapshot.stopResult != null -> DownloadState.STOPPED
             operation?.status == OperationStatus.FAILED || operation?.status == OperationStatus.INDETERMINATE -> DownloadState.FAILED
             else -> DownloadState.READY

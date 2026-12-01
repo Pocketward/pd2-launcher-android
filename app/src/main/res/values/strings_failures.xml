@@ -27,7 +27,7 @@
     <!-- The engine's own key check at the start of Install Diablo II; the key page then says why under the field (KeyProblems). -->
     <string name="failure_d2_key_check">The Diablo II key is not correct. Check the key and Try again.</string>
     <string name="failure_lod_key_check">The Lord of Destruction key is not correct. Check the key and Try again.</string>
-    <string name="failure_installer">Blizzard\'s installer stopped with an error. Check both CD keys and Try again.</string>
+    <string name="failure_installer">Blizzard\'s installer stopped at a message of its own and did not install. Try again. If it happens again, go Back and choose Fast download.</string>
     <string name="failure_existing_invalid">The Diablo II folder you chose is no longer there or has changed. Go back and choose it again.</string>
     <string name="failure_install">The install didn\'t finish. Try again. What is already downloaded is kept.</string>
     <!-- The game environment did not start for the install: the session service's reason. -->

@@ -111,7 +111,11 @@ static HWND find_button(HWND parent, const WCHAR *text, int depth) {
 
 /*
  * The helper outlives the installer's launching process and must exit on its
- * own so the Launcher's `wineserver -w` can prove the prefix quiet. Once any
+ * own so the Launcher's `wineserver -w` can prove the prefix quiet. It stays
+ * for the whole installation, also after the destination dialog was answered:
+ * a dialog that the installer shows later (its generic `Installer` window: an
+ * error, or a question) ends the stage at once, where the installer would
+ * wait for an answer until the Launcher's two-hour stage bound. Once any
  * reviewed installer window has been seen, a stretch without one means the
  * installer finished (a product whose consent or destination was already
  * settled shows neither dialog); the Auditor, not this exit, decides whether
@@ -169,7 +173,9 @@ static void exit_when_installer_finished(int absent_limit) {
  * Launcher's two-hour stage bound. After the license was answered the
  * installation runs in the same usable window with nothing to tell it from
  * the menu, so it is never clicked then; a window that stays usable with no
- * dialog for ten minutes (far longer than any installation) exits 23 too.
+ * dialog for ten minutes exits 23 too, until the destination dialog was
+ * answered: the installation that follows it has no bound here (the Launcher
+ * bounds the stage).
  */
 #define MENU_SETTLE_TICKS 20
 #define MENU_CLICKS 3
@@ -205,6 +211,29 @@ static void answer_menu(int license_answered) {
     }
 }
 
+/*
+ * A window that nothing answers: the installer disables its main window
+ * while a dialog is over it. The reviewed dialogs are answered at once, and
+ * the generic `Installer` dialog ends the stage by itself; a main window that
+ * stays disabled for two minutes after the license was answered waits for
+ * another window, which nothing here knows. That exits 24, so the stage fails
+ * with its own result instead of waiting for the Launcher's two-hour stage
+ * bound.
+ */
+#define UNANSWERED_TICKS 1200
+#define UNANSWERED_EXIT 24
+
+static int unanswered_ticks = 0;
+
+static void exit_when_unanswered(void) {
+    HWND main = main_window();
+    if (!main || !IsWindowVisible(main) || IsWindowEnabled(main)) {
+        unanswered_ticks = 0;
+        return;
+    }
+    if (++unanswered_ticks >= UNANSWERED_TICKS) ExitProcess(UNANSWERED_EXIT);
+}
+
 void __stdcall entry(void) {
     HWND eula = 0;
     while (!eula) {
@@ -219,17 +248,20 @@ void __stdcall entry(void) {
     if (!agree) ExitProcess(12);
     PostMessageW(agree, 0x00f5, 0, 0);
     menu_ticks = 0;
+    /* The destination dialog that was answered: each one is answered once. */
+    HWND answered = 0;
     for (;;) {
         HWND destination = FindWindowW(0, DESTINATION_TITLE);
-        if (destination) {
+        if (destination && destination != answered) {
             HWND ok = find_button(destination, OK_TEXT, 8);
             if (!ok) ExitProcess(13);
             PostMessageW(ok, 0x00f5, 0, 0);
-            ExitProcess(0);
+            answered = destination;
         }
         exit_on_error_dialog();
         exit_when_installer_finished(AFTER_LICENSE_ABSENT_TICKS);
-        answer_menu(1);
+        exit_when_unanswered();
+        if (!answered) answer_menu(1);
         Sleep(100);
     }
 }

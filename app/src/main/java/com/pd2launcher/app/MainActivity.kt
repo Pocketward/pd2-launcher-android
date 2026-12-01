@@ -36,8 +36,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -58,6 +60,8 @@ import com.pd2launcher.app.ui.AboutScreen
 import com.pd2launcher.app.ui.ControlsEditor
 import com.pd2launcher.app.ui.ControlsScreen
 import com.pd2launcher.app.ui.rememberImportRecord
+import com.pd2launcher.app.ui.ImportCheckQuestion
+import com.pd2launcher.app.ui.ImportOfficialQuestion
 import com.pd2launcher.app.ui.CheckScreen
 import com.pd2launcher.app.ui.CheckingDeviceScreen
 import com.pd2launcher.app.ui.DownloadScreen
@@ -69,10 +73,10 @@ import com.pd2launcher.app.ui.InstallRun
 import com.pd2launcher.app.ui.InstallScreen
 import com.pd2launcher.app.ui.InstallState
 import com.pd2launcher.app.ui.KeysScreen
-import com.pd2launcher.app.ui.LogShareUi
+import com.pd2launcher.app.ui.LogSaveUi
 import com.pd2launcher.app.ui.LauncherTheme
 import com.pd2launcher.app.ui.LocalFormFactor
-import com.pd2launcher.app.ui.LocalLogShare
+import com.pd2launcher.app.ui.LocalLogSave
 import com.pd2launcher.app.ui.LocalNetworkCheck
 import com.pd2launcher.app.ui.NetworkCheckUi
 import com.pd2launcher.app.ui.NetworkState
@@ -153,13 +157,13 @@ class MainActivity : ComponentActivity() {
     private val repairOpen = mutableStateOf(false)
     /** About, from Settings → App; over it. */
     private val aboutOpen = mutableStateOf(false)
-    /** Share logs and Save logs, beside a failure on Check, Download and Install, and Save logs from Settings → Help ([shareLogs], [saveLogs]). */
-    private val logShare = LogShareUi(onShare = ::shareLogs, onSave = ::saveLogs)
+    /** Save logs, beside a failure on Check, Download and Install, on Repair, and in Settings → Help ([saveLogs]). */
+    private val logSave = LogSaveUi(onSave = ::saveLogs)
     /** Whether the servers can be reached ([NetworkCheck]): on Check, and under a failed download ([checkNetwork]). */
     private val networkCheck = NetworkCheckUi(onRecheck = ::checkNetwork, onOpenSettings = ::openAppSettings)
-    /** The network checks' results, beside the app's other logs (Share logs packs them). */
+    /** The network checks' results, beside the app's other logs (Save logs packs them). */
     private val networkLog by lazy { RotatingLog(paths.logs, "network") }
-    /** Each controller as it connects, beside the app's other logs (Share logs packs them): what a player's controller sends. */
+    /** Each controller as it connects, beside the app's other logs (Save logs packs them): what a player's controller sends. */
     private val controllerLog by lazy {
         val log = RotatingLog(paths.logs, "controllers")
         ControllerLog(this) { line ->
@@ -210,7 +214,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Each controller's layout is read as it connects, for the life of the process.
         PadLayouts.watch(this)
-        // The Game view's logs, beside the app's other logs (Share logs packs them).
+        // The Game view's logs, beside the app's other logs (Save logs packs them).
         GameViewLog.open(paths.logs)
         if (debuggable) {
             // `am start -n com.pd2launcher.app.dev/com.pd2launcher.app.MainActivity --ez probe true`.
@@ -277,7 +281,7 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(
                     LocalFormFactor provides formFactor,
                     LocalRefusal provides refusal?.let { RefusalNotice(it, SessionService::dismissRefusal) },
-                    LocalLogShare provides logShare,
+                    LocalLogSave provides logSave,
                     LocalNetworkCheck provides networkCheck,
                 ) { Root() }
             }
@@ -638,6 +642,10 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 logs = Onboarding.repairLinks(record),
+                // Only with an engine that can check the game files, for an installed game.
+                onCheckGameFiles = { SessionService.command(Command.CheckGameFiles) }
+                    .takeIf { GameFileCheck.shown(status.snapshot, status.gameFileCheck) },
+                onDismissGameFileCheck = { SessionService.command(Command.DismissGameFileCheck) },
                 // After an update in place whose moved game the engine rejected: Import of it first.
                 onImport = {
                     repairOpen.value = false
@@ -672,6 +680,16 @@ class MainActivity : ComponentActivity() {
             val chosenRoute = deviceFacts?.let { DriverPage.route(it.driverOptions, picked.driverPick, picked.driverWay, software = status.softwareDriver) }
             // Review LOW-6: the facts line follows the route of the next Play, not the pick.
             val playRoute = routeOptions?.let { DriverChoice.route(it, forcedRoute, chosenRoute) }
+            val importQuestion = status.importQuestion?.takeIf {
+                status.playCheck != PlayCheck.State.Found && GameFileCheck.shown(status.snapshot, status.gameFileCheck)
+            }
+            // A Check game files that the app started by itself (after the import's update): Repair
+            // shows its progress and result. Only a new one opens it, not one counted before.
+            var fileCheckOpensSeen by rememberSaveable { mutableIntStateOf(status.fileCheckOpens) }
+            LaunchedEffect(status.fileCheckOpens) {
+                if (status.fileCheckOpens > fileCheckOpensSeen) repairOpen.value = true
+                fileCheckOpensSeen = status.fileCheckOpens
+            }
             PlayScreen(
                 // The engine's placeholder before its audit names no renderer or update yet.
                 facts = Play.facts(
@@ -694,7 +712,7 @@ class MainActivity : ComponentActivity() {
                     pressed()
                     SessionService.send(this@MainActivity, SessionService.ACTION_PLAY_WITHOUT_CHECK)
                 },
-                playAfterUpdate = status.playCheck is PlayCheck.State.Updating,
+                playAfterUpdate = (status.playCheck as? PlayCheck.State.Updating)?.goal == PlayCheck.Goal.START_GAME,
                 // In the engine alone: no game environment. Check files (Install Project Diablo 2) can
                 // fall back to the PD2 installer: it starts as Install's.
                 update = Play.update(status),
@@ -726,6 +744,7 @@ class MainActivity : ComponentActivity() {
                 language = status.snapshot?.takeIf(Onboarding::audited)?.gameLanguage,
                 gameProgram = LauncherSettings.gameProgram(status.snapshot?.settings),
                 launcherProgram = LauncherSettings.launcherProgram(status.snapshot?.settings),
+                covered = importQuestion != null,
             )
             // Once, after the first game session (never right after the install): the installer
             // downloads can go and, after an import from Android's own storage, so can the Diablo II
@@ -750,6 +769,23 @@ class MainActivity : ComponentActivity() {
                     },
                     onLater = { answer() },
                 )
+            }
+            // An import made the game ready: once, its question (ImportQuestion). Check runs Check
+            // game files, and Repair shows its progress and result; Update and check updates PD2 on
+            // Play first, and Repair opens when its check starts (fileCheckOpens).
+            when (importQuestion) {
+                ImportQuestion.FILES -> ImportCheckQuestion(
+                    onCheck = {
+                        repairOpen.value = true
+                        SessionService.answerImportQuestion(ImportAnswer.CHECK)
+                    },
+                    onSkip = { SessionService.answerImportQuestion(ImportAnswer.SKIP) },
+                )
+                ImportQuestion.OFFICIAL_OR_MODDED -> ImportOfficialQuestion(
+                    onOfficial = { SessionService.answerImportQuestion(ImportAnswer.OFFICIAL) },
+                    onModded = { SessionService.answerImportQuestion(ImportAnswer.MODDED) },
+                )
+                null -> Unit
             }
             // Play found a new version: Update (the game starts when it is done) or Cancel.
             if (status.playCheck == PlayCheck.State.Found) {
@@ -1003,29 +1039,21 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Share logs: [prepareLogs], then Android's share sheet offers the zip. A second press while
-     * one is prepared does nothing.
-     */
-    private fun shareLogs() = prepareLogs(LogShareUi.Action.SHARE) { zip ->
-        startActivity(LogShare.chooser(this, zip, getString(R.string.share_logs_subject), getString(R.string.share_logs_chooser)))
-    }
-
-    /**
      * Save logs: [prepareLogs], then Android's "Save as" screen asks where to put the zip (for
-     * example Downloads) and [saveChosen] copies it there.
+     * example Downloads) and [saveChosen] copies it there. A second press while one is prepared
+     * does nothing.
      */
-    private fun saveLogs() = prepareLogs(LogShareUi.Action.SAVE) { zip -> saveLogsTo.launch(zip.name) }
+    private fun saveLogs() = prepareLogs { zip -> saveLogsTo.launch(zip.name) }
 
     /**
-     * The zip for Share logs and Save logs: the engine saves a report first when it runs
+     * The zip for Save logs: the engine saves a report first when it runs
      * ([LogShare.awaitReport]), then [LogShare] packs it with the app's logs and [aboutDevice], and
      * [hand] passes it on once the app is on screen (a player who went elsewhere meanwhile finds it
      * on return). A save stays WORKING until the "Save as" screen answers ([saveChosen]).
      */
-    private fun prepareLogs(action: LogShareUi.Action, hand: (File) -> Unit) {
-        if (logShare.state == LogShareUi.State.WORKING) return
-        logShare.action = action
-        logShare.state = LogShareUi.State.WORKING
+    private fun prepareLogs(hand: (File) -> Unit) {
+        if (logSave.state == LogSaveUi.State.WORKING) return
+        logSave.state = LogSaveUi.State.WORKING
         lifecycleScope.launch {
             val handed = try {
                 val outcome = LogShare.awaitReport(
@@ -1034,7 +1062,7 @@ class MainActivity : ComponentActivity() {
                     dismiss = { SessionService.command(Command.DismissReport) },
                     timeoutMs = REPORT_WAIT_MS,
                 )
-                if (outcome !is LogShare.ReportOutcome.Saved) Log.w(TAG, "${action.name.lowercase()} logs: engine report ${LogShare.describe(outcome)}")
+                if (outcome !is LogShare.ReportOutcome.Saved) Log.w(TAG, "save logs: engine report ${LogShare.describe(outcome)}")
                 val zip = withContext(Dispatchers.IO) {
                     SessionService.checkpointLogs()
                     val launcher = officialLauncherFolder()
@@ -1048,13 +1076,10 @@ class MainActivity : ComponentActivity() {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Log.w(TAG, "${action.name.lowercase()} logs: $error")
+                Log.w(TAG, "save logs: $error")
                 false
             }
-            when {
-                !handed -> logShare.state = LogShareUi.State.FAILED
-                action == LogShareUi.Action.SHARE -> logShare.state = LogShareUi.State.IDLE
-            }
+            if (!handed) logSave.state = LogSaveUi.State.FAILED
         }
     }
 
@@ -1065,12 +1090,11 @@ class MainActivity : ComponentActivity() {
      * gets no tail of it. A provider that cannot empty a file ("wt") is written as "w".
      */
     private fun saveChosen(target: Uri?) {
-        logShare.action = LogShareUi.Action.SAVE
         if (target == null) {
-            logShare.state = LogShareUi.State.IDLE
+            logSave.state = LogSaveUi.State.IDLE
             return
         }
-        logShare.state = LogShareUi.State.WORKING
+        logSave.state = LogSaveUi.State.WORKING
         lifecycleScope.launch {
             val saved = try {
                 withContext(Dispatchers.IO) {
@@ -1095,7 +1119,7 @@ class MainActivity : ComponentActivity() {
                 Log.w(TAG, "save logs: $error")
                 false
             }
-            logShare.state = if (saved) LogShareUi.State.SAVED else LogShareUi.State.FAILED
+            logSave.state = if (saved) LogSaveUi.State.SAVED else LogSaveUi.State.FAILED
         }
     }
 
@@ -1239,6 +1263,16 @@ class MainActivity : ComponentActivity() {
         SessionService.appForeground(false, closed = closing || isFinishing)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) SessionService.recoverGameAudioFocus()
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        SessionService.recoverGameAudioFocus()
+    }
+
     /**
      * The activity became the top resumed one, or no longer is ([top]): on a phone with two
      * displays, or with another app's window over it, the input goes elsewhere. In game-view.log.
@@ -1247,6 +1281,7 @@ class MainActivity : ComponentActivity() {
         super.onTopResumedActivityChanged(top)
         GameViewLog.topResumed = top
         GameViewLog.line(GameViewLines.topResumed(top))
+        if (top) SessionService.recoverGameAudioFocus()
     }
 
     override fun onDestroy() {
@@ -1435,7 +1470,7 @@ class MainActivity : ComponentActivity() {
         const val MEASURED_FULL_RATE_PREFERENCES = "screen_rate"
         /** The controllers log's lines in logcat too ([controllerLog]). */
         const val CONTROLLERS_TAG = "pd2-controllers"
-        /** How long Share logs and Save logs wait for the engine's report before they go on without one. */
+        /** How long Save logs wait for the engine's report before they go on without one. */
         const val REPORT_WAIT_MS = 20_000L
         /** Whether Settings → App was open, kept when Android ends the app under it. */
         const val STATE_APP_PAGE = "app_page_open"

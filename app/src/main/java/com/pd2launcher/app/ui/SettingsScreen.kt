@@ -204,7 +204,8 @@ fun SettingsScreen(
         val stays = fromTouch && input.inputMode == InputMode.Keyboard && (!phone || nav.pageShown) && !nav.popup &&
             nav.scroll.getValue(nav.page).value > 0 && rows.focusInView()
         fromTouch = input.inputMode == InputMode.Touch
-        if (!stays) runCatching { start.requestFocus() }
+        // An open sheet takes the focus itself ([ChoiceSheet]); the list must not take it from under the sheet.
+        if (!stays && !nav.popup) runCatching { start.requestFocus() }
     }
     // A closed sheet, and Buttons, About or the on-screen controls on the way back: the row that
     // opened it, which is in view, so the page does not scroll. On the way back Settings is new:
@@ -858,15 +859,15 @@ private fun BoxScope.DisplaySheet(
 @Composable
 private fun BoxScope.ChoiceSheet(title: String, phone: Boolean, onClose: () -> Unit, intro: String, content: @Composable ColumnScope.(FocusRequester) -> Unit) {
     BackHandler(onBack = onClose)
-    Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.5f)).clickable(remember { MutableInteractionSource() }, null, onClick = onClose))
+    Box(Modifier.matchParentSize().dim(0.5f, onClose))
     val sheet = if (phone) {
         Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.72f)
     } else {
         Modifier.align(Alignment.CenterEnd).width(340.dp).fillMaxHeight()
     }
     val first = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
-    Column(sheet.windowInsetsPadding(WindowInsets.safeDrawing).padding(8.dp).clip(RowShape).background(Palette.Surface).border(1.dp, Palette.Rule, RowShape)) {
+    InitialFocus(first)
+    Column(sheet.windowInsetsPadding(WindowInsets.safeDrawing).padding(8.dp).clip(RowShape).background(Palette.Surface).border(1.dp, Palette.Rule, RowShape).holdsFocus()) {
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(title, style = Type.Body, color = Palette.Text, modifier = Modifier.weight(1f))
             LauncherButton(stringResource(R.string.controls_picker_done), onClose, kind = Kind.QUIET, height = 48.dp, padding = 14.dp)

@@ -12,7 +12,7 @@ import java.util.TimeZone
 import kotlin.math.abs
 
 /**
- * Memory pressure in the service log, which Share logs and Save logs give: the device's memory
+ * Memory pressure in the service log, which Save logs gives: the device's memory
  * (`/proc/meminfo`) when the game starts and when it stops, and while it runs a short line each
  * time MemAvailable moved by [CHANGE_KB] or more since the last line, at most one in
  * [INTERVAL_MS] ([Watch]); each `onTrimMemory` level ([trimLevel]); and at each start of the

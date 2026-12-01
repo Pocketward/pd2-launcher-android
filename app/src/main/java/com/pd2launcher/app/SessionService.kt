@@ -23,6 +23,7 @@ import android.view.InputDevice
 import com.pd2launcher.app.control.Command
 import com.pd2launcher.app.control.ControlChannel
 import com.pd2launcher.app.control.DisplaySize
+import com.pd2launcher.app.control.GameFileCheckState
 import com.pd2launcher.app.control.EngineMessage
 import com.pd2launcher.app.control.Game
 import com.pd2launcher.app.control.HostFacts
@@ -115,6 +116,18 @@ data class SessionStatus(
     val routeChosen: Boolean = false,
     /** The engine of this install can run the Software driver (its welcome's `gdi_adjmouse`, [DriverPage.softwareRuns]; kept in [RouteState.engineSoftware]). */
     val softwareDriver: Boolean = false,
+    /** The running engine can check the game files (its welcome's `game_file_check`, [GameFileCheck.capable]). */
+    val gameFileCheck: Boolean = false,
+    /**
+     * An import made the game ready ([ImportCheckOffer]): Play asks this once ([ImportQuestion]),
+     * until the player answers ([SessionService.answerImportQuestion]).
+     */
+    val importQuestion: ImportQuestion? = null,
+    /**
+     * How many times the app started Check game files by itself, after the import's update
+     * ([PlayCheck.Goal.CHECK_FILES]): each new one opens Repair, where its progress and result show.
+     */
+    val fileCheckOpens: Int = 0,
     /**
      * When the official PD2 launcher's session started (elapsed real time; [LauncherStart.since]),
      * while it runs: the Game view counts the seconds of its start from it.
@@ -184,6 +197,8 @@ class SessionService : Service() {
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { Thread(it, "pd2-session") }
     /** The save syncs that wait for nothing ([syncSavesSoon]): off the worker, so a slow folder holds no other step. */
     private val syncWorker: ExecutorService = Executors.newSingleThreadExecutor { Thread(it, "pd2-save-sync") }
+    /** Whether an import made the game ready ([SessionStatus.importQuestion]); worker thread only. */
+    private val importCheckOffer = ImportCheckOffer()
     /** Awake while a job downloads or installs ([WorkLocks]); changed on the worker only. */
     private val workLocks by lazy { WorkLocks(this) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -213,6 +228,8 @@ class SessionService : Service() {
     private var xScreenGiven = false
     /** The `seq` of the install start the game environment was started for, until it is refused or another starts. */
     private var installStart: Long? = null
+    /** When the snapshot first showed Check game files running (elapsed realtime), for its log line's time. */
+    private var gameFileCheckSince: Long? = null
     /**
      * The official PD2 launcher's command sent ([OpenOfficialLauncher][Command.OpenOfficialLauncher]
      * `seq`, the newest snapshot before it and that snapshot's operation), until its session shows,
@@ -254,7 +271,7 @@ class SessionService : Service() {
     /** The device's memory lines while the game runs ([MemoryLog.Watch]); worker thread only. */
     private val memoryWatch = MemoryLog.Watch()
     private val perfWatch = PerfWatch()
-    /** The engine's snapshots in the service log, a line for each change ([SnapshotLines]): the snapshot collection, Share logs and the service's end. */
+    /** The engine's snapshots in the service log, a line for each change ([SnapshotLines]): the snapshot collection, Save logs and the service's end. */
     private val snapshotLines = SnapshotLines({ log(it) })
     /** The game's frames in the service log ([FrameWatch]); the frame look only. */
     private val frameWatch = FrameWatch()
@@ -1214,6 +1231,7 @@ class SessionService : Service() {
             connection.send(command).also {
                 log("command seq $it: $command")
                 if (command is Command.SelectExistingInstall) selectSent = it
+                importCheckOffer.sent(command, it)
                 // A job asked for: no capture of the prefix state until a snapshot shows it.
                 val job = PrefixStateKeeper.requestsJob(command)
                 _status.update { status ->
@@ -1230,30 +1248,6 @@ class SessionService : Service() {
         } catch (error: Exception) {
             log("command $command failed: $error")
             null
-        }
-    }
-
-    /**
-     * Whether `taskset <mask> true` runs here ([EngineCores.accepts]): firmware that refuses
-     * taskset's `sched_setaffinity` ends it with status 1 (issue #13). Debug builds: the file of
-     * [SessionPaths.tasksetFailsForTest] makes it fail, as on that firmware.
-     */
-    private fun tasksetRuns(mask: String): Boolean {
-        if (BuildConfig.DEBUG && paths.tasksetFailsForTest.exists()) {
-            log("taskset check: refused by the debug switch ${paths.tasksetFailsForTest.name}")
-            return false
-        }
-        return try {
-            val check = ProcessBuilder(LittleCores.TASKSET, mask, "/system/bin/true").redirectErrorStream(true).start()
-            val ended = check.waitFor(TASKSET_CHECK_MS, TimeUnit.MILLISECONDS)
-            if (!ended) check.destroyForcibly()
-            val output = check.inputStream.bufferedReader().readText().trim()
-            (ended && check.exitValue() == 0).also { ok ->
-                if (!ok) log("taskset check: ${if (ended) "status ${check.exitValue()}" else "no end in $TASKSET_CHECK_MS ms"}${if (output.isEmpty()) "" else ": $output"}")
-            }
-        } catch (error: IOException) {
-            log("taskset check: $error")
-            false
         }
     }
 
@@ -1290,6 +1284,7 @@ class SessionService : Service() {
             }
             return connection.sendAuthorize(d2Key, lodKey).also {
                 log("command seq $it: authorize")
+                importCheckOffer.authorized()
                 _status.update { status -> status.copy(refusal = null) }
             }
         } catch (error: Exception) {
@@ -1314,6 +1309,7 @@ class SessionService : Service() {
             keepPutOffPrefixState()
         }
         log("engine command error: seq ${error.seq}: ${error.reason}")
+        importCheckOffer.refused(error.seq, _status.value.snapshot)
         launcherLog.refused(error.seq, error.reason)
         // Play's renderer command was refused: the launch goes on at once with the stored renderer ([GlideFirst]).
         if (error.seq in glideSeqs && glideAskedAt != null) {
@@ -1401,11 +1397,12 @@ class SessionService : Service() {
         log("UBWC flag hint: ${UbwcFlagHint.choice(gpu, read = { VulkanDriverProbe.read(paths.vulkanProbeMarker) }).describeOn(engineRoute)}")
         val fonts = SystemFontList.write(paths.systemFonts)
         log("phone fonts: $fonts language fonts listed for Wine")
-        // On the CPUs outside the little cores, with all it starts (EngineCores).
+        // On the CPUs outside the little cores, with all it starts (Taskset).
         val cores = LittleCores.othersOfDevice()
         val mask = LittleCores.mask(cores)
-        val pinned = mask != null && File(LittleCores.TASKSET).canExecute() && EngineCores.accepts { tasksetRuns(mask) }
-        val (engineProgram, engineArguments) = EngineCores.command(mask, pinned, listOf(loader, enginePath.path, "--engine"))
+        val pinned = mask != null && File(LittleCores.TASKSET).canExecute() &&
+            Taskset.accepts(mask) { Taskset.runs(it, BuildConfig.DEBUG && paths.tasksetFailsForTest.exists(), ::log) }
+        val (engineProgram, engineArguments) = Taskset.command(mask, pinned, listOf(loader, enginePath.path, "--engine"))
         log(
             when {
                 mask == null -> "engine: on every CPU (one cluster, or its clocks cannot be read)"
@@ -1462,7 +1459,7 @@ class SessionService : Service() {
                 log("graphics: the engine ${if (software) "can" else "cannot"} run the Software driver; the route is read again")
                 post { applyGraphicsRoute() }
             }
-            _status.update { it.copy(softwareDriver = software) }
+            _status.update { it.copy(softwareDriver = software, gameFileCheck = GameFileCheck.capable(welcome)) }
             // Only an engine that answered proves the userland works; every older version goes now.
             UserlandInstaller(paths.userlandRoot, OwnedProcesses) { log("userland: $it") }.markStarted()
         } catch (error: Exception) {
@@ -1498,6 +1495,7 @@ class SessionService : Service() {
      */
     private fun forgetEngineCommands() {
         installStart = null
+        importCheckOffer.engineGone()
         installEnvironment = false
         installWork.clear()
         launcherSent = null
@@ -1549,6 +1547,18 @@ class SessionService : Service() {
         )
         if (!applied) return
         snapshotLines.next(summary(message), message.seq, System.currentTimeMillis())
+        // Check game files failed: the screen says so in plain words, the engine's reason is here.
+        next.gameFileCheck?.takeIf { it.state == GameFileCheckState.FAILED && previous?.gameFileCheck?.state != GameFileCheckState.FAILED }
+            ?.let { log("game file check failed: ${it.reason}") }
+        // Its start and, once done, its result: the players' logs say what the check found.
+        val checkState = next.gameFileCheck?.state
+        if (checkState == GameFileCheckState.RUNNING && previous?.gameFileCheck?.state != GameFileCheckState.RUNNING) {
+            gameFileCheckSince = now
+            log("game file check started")
+        }
+        next.gameFileCheck?.takeIf { it.state == GameFileCheckState.DONE && previous?.gameFileCheck?.state != GameFileCheckState.DONE }
+            ?.let { log(GameFileCheck.doneLine(it, gameFileCheckSince?.let { since -> now - since })) }
+        if (checkState != GameFileCheckState.RUNNING) gameFileCheckSince = null
         launcherLog.snapshot(next, ::otherProcesses)
         // The engine's check after a finished update shows as Checking at once; were that
         // snapshot missed (and the check found Available), Play waits at most this long.
@@ -1564,6 +1574,11 @@ class SessionService : Service() {
         // still running: Repair); the other way round both route to the same screen.
         SetupRecordStore.follow(this@SessionService, next)?.let { record ->
             log("setup record: $record")
+            // An import made the game ready: Play asks once about the imported files.
+            importCheckOffer.recordChanged(record)?.takeIf { _status.value.gameFileCheck }?.let { question ->
+                log("an import made the game ready: Play asks about the imported files ($question)")
+                _status.update { it.copy(importQuestion = question) }
+            }
             // Start over took the installation: the downloads notice waits for the next one.
             if (record == SetupRecord.NONE) {
                 AppSettingsStore.startedOver(this@SessionService)
@@ -2166,19 +2181,28 @@ class SessionService : Service() {
         when (val state = status.playCheck) {
             is PlayCheck.State.Checking -> when (val outcome = PlayCheck.next(state, status, now)) {
                 is PlayCheck.Outcome.Wait -> if (outcome.state != state) setPlayCheck(outcome.state)
-                is PlayCheck.Outcome.Play -> if (appForeground) {
+                // The import's official PD2: no new version (or no answer): its files now.
+                is PlayCheck.Outcome.Play -> if (state.goal == PlayCheck.Goal.CHECK_FILES) {
+                    log("import: ${outcome.note?.let { "no answer from the update check ($it)" } ?: "PD2 is up to date"}; Check game files")
+                    setPlayCheck(null)
+                    startFileCheck()
+                } else if (appForeground) {
                     log("Play: ${outcome.note?.let { "no answer from the update check ($it)" } ?: "the update check found no new version"}; the game starts")
                     startGame(outcome.note)
                 } else {
                     log("Play: the update check ended with the app in the background; the game does not start")
                     setPlayCheck(null)
                 }
-                PlayCheck.Outcome.Ask -> {
+                // The import's official PD2: the player chose Update and check, so no question.
+                PlayCheck.Outcome.Ask -> if (state.goal == PlayCheck.Goal.CHECK_FILES) {
+                    log("import: a new Project Diablo 2 version; it updates, then Check game files")
+                    applyUpdate(PlayCheck.Goal.CHECK_FILES)
+                } else {
                     log("Play: the update check found a new Project Diablo 2 version; asking")
                     setPlayCheck(PlayCheck.State.Found)
                 }
                 PlayCheck.Outcome.Drop -> {
-                    log("Play: the update check ended without a start (engine ${status.engine}, refusal ${status.refusal?.reason})")
+                    log("${if (state.goal == PlayCheck.Goal.CHECK_FILES) "import: the update check" else "Play: the update check"} ended without a start (engine ${status.engine}, refusal ${status.refusal?.reason})")
                     setPlayCheck(null)
                 }
             }
@@ -2188,7 +2212,11 @@ class SessionService : Service() {
             }
             is PlayCheck.State.Updating -> when (val outcome = PlayCheck.afterUpdate(state, status, now)) {
                 is PlayCheck.Outcome.Wait -> if (outcome.state != state) setPlayCheck(outcome.state)
-                is PlayCheck.Outcome.Play -> if (appForeground) {
+                is PlayCheck.Outcome.Play -> if (state.goal == PlayCheck.Goal.CHECK_FILES) {
+                    log("import: the update succeeded; Check game files")
+                    setPlayCheck(null)
+                    startFileCheck()
+                } else if (appForeground) {
                     log("Play: the update succeeded; the game starts")
                     startGame(null)
                 } else {
@@ -2196,7 +2224,9 @@ class SessionService : Service() {
                     setPlayCheck(null)
                 }
                 else -> {
-                    log("Play: the update did not succeed; the game does not start")
+                    // Play's update view says what happened (Try again, Resume); the import's check
+                    // waits, as an older PD2 shows as different.
+                    log(if (state.goal == PlayCheck.Goal.CHECK_FILES) "import: the update did not succeed; no Check game files" else "Play: the update did not succeed; the game does not start")
                     setPlayCheck(null)
                 }
             }
@@ -2213,14 +2243,53 @@ class SessionService : Service() {
             setPlayCheck(null)
             return
         }
+        log("Play: the new version's question: Update")
+        applyUpdate(PlayCheck.Goal.START_GAME)
+    }
+
+    /** The engine's update of PD2; when it succeeds, [goal] follows ([followPlayCheck]). */
+    private fun applyUpdate(goal: PlayCheck.Goal) {
         beginOperation("Update", cancelled = { setPlayCheck(null) }) {
             val after = _status.value.snapshotSeq ?: -1
             val seq = sendCommand(Command.ApplyUpdate)
-            log("Play: the new version's question: Update${seq?.let { " (seq $it); the game starts when it succeeds" } ?: " not sent"}")
-            setPlayCheck(seq?.let { PlayCheck.State.Updating(it, SystemClock.elapsedRealtime(), afterSnapshot = after) })
+            log("update${seq?.let { " sent (seq $it); then $goal" } ?: " not sent"}")
+            setPlayCheck(seq?.let { PlayCheck.State.Updating(it, SystemClock.elapsedRealtime(), afterSnapshot = after, goal = goal) })
             // An update that never shows is dropped after the check's wait, also with no other snapshot.
             if (seq != null) followLater(PlayCheck.WAIT_MS)
         }
+    }
+
+    /**
+     * The import's PD2 is the official one (Update and check): game updates on, Check again for a
+     * new version, the update when there is one, then Check game files ([PlayCheck.Goal.CHECK_FILES]).
+     * With no network PD2 cannot update: the check then compares Diablo II and Lord of Destruction
+     * only and says so.
+     */
+    private fun checkImportedPd2() {
+        val snapshot = _status.value.snapshot
+        if (snapshot?.settings?.updateChecks == false) sendCommand(LauncherSettings.gameUpdateChecks(true))
+        if (!online()) {
+            log("import: Android has no network; Check game files without the update")
+            startFileCheck()
+            return
+        }
+        val sentAt = SystemClock.elapsedRealtime()
+        setPlayCheck(PlayCheck.State.Checking(null, sentAt, before = snapshot?.update, goal = PlayCheck.Goal.CHECK_FILES))
+        val seq = sendCommand(Command.CheckAgain)
+        if (seq == null) {
+            log("import: the update check was not sent; Check game files")
+            setPlayCheck(null)
+            startFileCheck()
+            return
+        }
+        log("import: looking for a new Project Diablo 2 version first (Check again, seq $seq)")
+        _status.update { status -> (status.playCheck as? PlayCheck.State.Checking)?.let { status.copy(playCheck = it.copy(seq = seq)) } ?: status }
+        followLater(PlayCheck.WAIT_MS)
+    }
+
+    /** Check game files that the app starts by itself: Repair opens ([SessionStatus.fileCheckOpens]). */
+    private fun startFileCheck() {
+        if (sendCommand(Command.CheckGameFiles) != null) _status.update { it.copy(fileCheckOpens = it.fileCheckOpens + 1) }
     }
 
     /**
@@ -2761,7 +2830,7 @@ class SessionService : Service() {
                     if (pixels != null) launcherLog.screen(OfficialLauncherLog.picture(pixels.header.width, pixels.header.height, pixels::pixel))
                 }
                 // Only while the launcher runs alone: the windows of its game or updater are not its own.
-                val windows = if (LauncherHang.watched(processes)) withContext(Dispatchers.IO) { XWindows.showing(GameEnvironment.DISPLAY) } else null
+                val windows = if (LauncherHang.watched(processes)) withContext(Dispatchers.IO) { XWindows.showing(paths.xSocket) } else null
                 val shown = windows?.isNotEmpty()
                 if (shown != null && shown != windowShown) {
                     windowShown = shown
@@ -3097,7 +3166,7 @@ class SessionService : Service() {
      * sound needs nothing here: Wine finds its ALSA configuration in `XDG_RUNTIME_DIR`).
      */
     private fun gameSessionEnvironment(): List<String> = listOf(
-        "DISPLAY=${GameEnvironment.DISPLAY}",
+        "DISPLAY=${XSocket.display(paths.xSocket)}",
         "PD2_GAMEPAD_FILE=${GameEnvironment.gamepadFile(paths).path}",
     )
 
@@ -3233,8 +3302,6 @@ class SessionService : Service() {
         )
         private const val TAG = "pd2-session"
         private const val ENGINE_TAG = "pd2-engine"
-        /** The longest wait for the one taskset check of the app's process ([EngineCores]). */
-        private const val TASKSET_CHECK_MS = 2_000L
         private const val ENGINE_LINE = "pd2-launcher:"
         const val ACTION_START = "com.pd2launcher.app.action.START"
         /** Try again after the engine or the userland failed: a fresh start, its failures forgotten ([RestartPolicy]). */
@@ -3327,6 +3394,12 @@ class SessionService : Service() {
             service.post { service.applyBackgroundSound() }
             // Closed with nothing running: the session ends at once.
             if (!foreground && closed) service.post { service.stopWhenIdle() }
+        }
+
+        /** Returning interaction to a visible game can recover audio without an onStart/onStop. */
+        fun recoverGameAudioFocus() {
+            val service = running ?: return
+            service.post { service.game.recoverAudioFocus() }
         }
 
         /**
@@ -3465,13 +3538,29 @@ class SessionService : Service() {
             service.post { service.answerNewVersion(update) }
         }
 
+        /**
+         * The answer to the import's question ([SessionStatus.importQuestion]); it does not show
+         * again. Check starts Check game files, Skip nothing. Modded turns game updates off. Official
+         * turns them on, updates PD2 and then checks the files ([SessionService.checkImportedPd2]).
+         */
+        fun answerImportQuestion(answer: ImportAnswer) {
+            _status.update { it.copy(importQuestion = null) }
+            when (answer) {
+                ImportAnswer.CHECK -> command(Command.CheckGameFiles)
+                ImportAnswer.SKIP -> Unit
+                ImportAnswer.MODDED -> command(LauncherSettings.gameUpdateChecks(false))
+                ImportAnswer.OFFICIAL -> running?.let { service -> service.post { service.checkImportedPd2() } }
+            }
+            running?.let { service -> service.post { service.log("the import's question: $answer") } }
+        }
+
         /** The player dismissed the refusal on screen. */
         fun dismissRefusal() {
             _status.update { it.copy(refusal = null) }
         }
 
         /**
-         * Before Share logs and Save logs: an open run of the official launcher writes its last
+         * Before Save logs: an open run of the official launcher writes its last
          * engine lines so far ([OfficialLauncherLog.checkpoint]), and the service log the engine
          * snapshots counted since its last snapshot line ([SnapshotLines.checkpoint]).
          */

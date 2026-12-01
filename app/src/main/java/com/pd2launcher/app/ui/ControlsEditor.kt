@@ -586,8 +586,7 @@ private fun BoxScope.CustomSheet(draft: Draft, onChange: (Draft) -> Unit, onCanc
     var keyboard by remember { mutableStateOf(false) }
     BackHandler(enabled = keyboard) { keyboard = false }
     Box(
-        Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.5f))
-            .clickable(remember { MutableInteractionSource() }, null) { if (keyboard) keyboard = false else onCancel() },
+        Modifier.matchParentSize().dim(0.5f) { if (keyboard) keyboard = false else onCancel() },
     )
     if (keyboard) {
         AnyKeyPanel(
@@ -598,14 +597,15 @@ private fun BoxScope.CustomSheet(draft: Draft, onChange: (Draft) -> Unit, onCanc
             },
             onBack = { keyboard = false },
             modifier = Modifier.align(Alignment.Center).windowInsetsPadding(WindowInsets.safeDrawing).padding(8.dp)
-                .widthIn(max = 800.dp).fillMaxWidth().fillMaxHeight(),
+                .widthIn(max = 800.dp).fillMaxWidth().fillMaxHeight().holdsFocus(),
         )
         return
     }
     val first = remember { FocusRequester() }
+    InitialFocus(first)
     Column(
         Modifier.align(Alignment.CenterEnd).windowInsetsPadding(WindowInsets.safeDrawing).padding(8.dp).width(SHEET_WIDTH).fillMaxHeight()
-            .clip(RowShape).background(Palette.Surface).border(1.dp, Palette.Rule, RowShape),
+            .clip(RowShape).background(Palette.Surface).border(1.dp, Palette.Rule, RowShape).holdsFocus(),
     ) {
         Row(
             Modifier.fillMaxWidth().padding(start = SHEET_GUTTER, end = SHEET_GUTTER, top = 6.dp, bottom = 6.dp),

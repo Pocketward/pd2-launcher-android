@@ -9,8 +9,8 @@ import java.io.File
 import java.util.Locale
 
 /**
- * The official PD2 launcher's own log, `files/logs/official-launcher.log` ([NAME]), which Share
- * logs and Save logs pack with the app's other logs: one section for each run, from a press of its
+ * The official PD2 launcher's own log, `files/logs/official-launcher.log` ([NAME]), which Save
+ * logs packs with the app's other logs: one section for each run, from a press of its
  * button ([begin]) to the end of the engine's session ([end]), so that the logs say why the
  * launcher did not open. A run has:
  * - what the press found: the X screen, the launcher's files ([LauncherFiles]: PD2Launcher.exe's
@@ -303,7 +303,7 @@ class OfficialLauncherLog(private val write: (String) -> Unit, private val now: 
     }
 
     /**
-     * Share logs or Save logs while a run is open (a launcher window that never shows, say): the
+     * Save logs while a run is open (a launcher window that never shows, say): the
      * engine lines kept for the end so far are written now, so the zip has them; the run goes on.
      */
     fun checkpoint() {

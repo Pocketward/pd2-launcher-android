@@ -85,7 +85,7 @@ fun CheckScreen(
         }
         checkWaits(action)?.let { WaitNote(text(it)) }
         // A check that failed (the engine or the game support files): its logs say why.
-        if (tone == Tone.ERROR) ShareLogsLink(Modifier.padding(top = 8.dp))
+        if (tone == Tone.ERROR) SaveLogsLink(Modifier.padding(top = 8.dp))
     }
 }
 

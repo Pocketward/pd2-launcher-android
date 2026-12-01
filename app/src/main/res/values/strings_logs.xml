@@ -1,20 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Settings → Help → Problem reports: its note, Detailed logging and Save logs. Save logs and Share logs also beside a failure on Check, Download and Install (LogShare.kt). -->
+    <!-- Settings → Help → Problem reports: its note, Detailed logging and Save logs. Save logs also beside a failure on Check, Download and Install, and on Repair (LogShare.kt). -->
     <string name="settings_section_problem_reports">Problem reports</string>
     <string name="settings_logs_note">Logs hold no CD keys. They can show character names and network addresses.</string>
     <!-- Help's line in the list of pages. -->
     <string name="settings_section_logs">Logs</string>
-    <string name="share_logs">Share logs</string>
     <string name="settings_detailed_logging">Detailed logging</string>
     <string name="settings_detailed_logging_body">Records more. Turn it off after you send the logs.</string>
-    <string name="share_logs_working">Preparing the logs…</string>
-    <string name="share_logs_failed">The logs couldn\'t be prepared. Try again.</string>
+    <string name="save_logs_working">Preparing the logs…</string>
     <string name="save_logs">Save logs</string>
     <string name="save_logs_body">Saves the logs as one file in a folder that you pick.</string>
     <string name="save_logs_saved">The logs are saved.</string>
     <string name="save_logs_failed">The logs couldn\'t be saved. Try again.</string>
-    <!-- The share sheet: its title, and the subject an email app gets. -->
-    <string name="share_logs_chooser">Share logs</string>
-    <string name="share_logs_subject">PD2 Launcher logs</string>
 </resources>

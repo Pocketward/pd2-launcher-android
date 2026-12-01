@@ -158,7 +158,10 @@ fun LootFiltersPage(onBack: () -> Unit) {
                     kind = Kind.QUIET, height = 48.dp, focusRequester = back, padding = 14.dp,
                 )
                 ScreenTitle(if (step) authorTitle(state) else stringResource(R.string.loot_title), Modifier.padding(start = 4.dp).weight(1f))
-                if (!phone) ExternalLink(stringResource(R.string.loot_help)) { actions.open(LootFilters.HELP_URL) }
+                if (!phone) {
+                    ExternalLink(stringResource(R.string.loot_compare)) { actions.open(LootFilters.COMPARE_URL) }
+                    ExternalLink(stringResource(R.string.loot_help)) { actions.open(LootFilters.HELP_URL) }
+                }
             }
             Rule()
             when {
@@ -526,6 +529,12 @@ private fun LazyListScope.firstPage(state: LootFilterStore.State, actions: Actio
     }
     item { GroupLabel(stringResource(R.string.loot_section_help), Modifier.padding(start = 14.dp)) }
     item { PhoneRow(stringResource(R.string.loot_help), null, stringResource(R.string.loot_help_body), external = true) { actions.open(LootFilters.HELP_URL) } }
+    item {
+        Column {
+            Rule(Modifier.padding(horizontal = 14.dp))
+            PhoneRow(stringResource(R.string.loot_compare), null, stringResource(R.string.loot_compare_body), external = true) { actions.open(LootFilters.COMPARE_URL) }
+        }
+    }
 }
 
 /**

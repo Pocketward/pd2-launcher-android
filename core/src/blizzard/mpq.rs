@@ -1,6 +1,10 @@
 //! The MPQ archives of Diablo II's installers and game: reading members of
-//! the Installer Tome (stored or zlib, no encryption) and adding members to
-//! a game archive in place.
+//! the Installer Tome (stored or zlib, no encryption), adding members to a
+//! game archive in place, and listing a game archive's members as they are
+//! stored (for the game-file check).
+//!
+//! An added member is stored as Blizzard's installer stores it, so the game
+//! archives hold the same bytes as a real Blizzard install ([`pack`]).
 //!
 //! An addition never breaks the archive: the member data goes after the
 //! archive's current end, then the new hash and block tables after it, and
@@ -17,6 +21,10 @@ use std::{
     os::unix::fs::FileExt,
     sync::OnceLock,
 };
+
+use flate2::{Compress, Compression, FlushCompress};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"MPQ\x1a";
 const EXISTS: u32 = 0x8000_0000;
@@ -44,6 +52,8 @@ pub(crate) enum MpqError {
     Full,
     /// Reading or writing the file failed.
     Io,
+    /// The caller stopped a listing.
+    Stopped,
 }
 
 impl From<io::Error> for MpqError {
@@ -126,6 +136,20 @@ struct BlockEntry {
     flags: u32,
 }
 
+/// One member as the archive stores it: its hash-table entry, its block's
+/// flags and size, and the SHA-256 of its stored bytes (not decrypted, not
+/// decompressed).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RawMember {
+    pub(crate) hash_a: u32,
+    pub(crate) hash_b: u32,
+    pub(crate) locale: u16,
+    pub(crate) flags: u32,
+    /// The member's size when read.
+    pub(crate) size: u32,
+    pub(crate) sha256_raw: [u8; 32],
+}
+
 /// One open archive.
 pub(crate) struct Archive {
     file: File,
@@ -144,7 +168,7 @@ struct AddPlan {
     hash_at: u64,
 }
 
-/// One member to add: its name and its whole data, stored as it is.
+/// One member to add: its name and its whole data, which [`pack`] stores.
 pub(crate) struct NewMember<'a> {
     pub(crate) name: &'a str,
     pub(crate) data: &'a [u8],
@@ -347,6 +371,60 @@ impl Archive {
         Ok(buffer)
     }
 
+    /// Every member the hash table names, sorted, with the SHA-256 of the
+    /// bytes its block stores. Nothing is decrypted
+    /// or decompressed, so any compression or encryption reads the same.
+    /// Entries whose block is gone are left out.
+    /// `progress` gets the stored bytes read so far; `stopped` ends the
+    /// listing between reads.
+    pub(crate) fn raw_members(
+        &self,
+        stopped: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<Vec<RawMember>, MpqError> {
+        let mut members = Vec::new();
+        let mut buffer = vec![0_u8; 1 << 20];
+        let mut done = 0;
+        for entry in &self.hashes {
+            if entry.block == EMPTY || entry.block == DELETED {
+                continue;
+            }
+            let block = *self
+                .blocks
+                .get(entry.block as usize)
+                .ok_or(MpqError::Format)?;
+            if block.flags & EXISTS == 0 {
+                continue;
+            }
+            let mut hasher = Sha256::new();
+            let offset = u64::from(block.offset);
+            let stored = u64::from(block.stored);
+            let mut read = 0;
+            while read < stored {
+                if stopped() {
+                    return Err(MpqError::Stopped);
+                }
+                let length = (stored - read).min(buffer.len() as u64) as usize;
+                self.file
+                    .read_exact_at(&mut buffer[..length], offset + read)?;
+                hasher.update(&buffer[..length]);
+                read += length as u64;
+                done += length as u64;
+                progress(done);
+            }
+            members.push(RawMember {
+                hash_a: entry.name1,
+                hash_b: entry.name2,
+                locale: entry.locale,
+                flags: block.flags,
+                size: block.size,
+                sha256_raw: hasher.finalize().into(),
+            });
+        }
+        members.sort_unstable();
+        Ok(members)
+    }
+
     /// Whether member `name` is in the archive.
     #[cfg(test)]
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -356,26 +434,36 @@ impl Archive {
     /// Whether `members` can be added: every slot and offset found, nothing
     /// written. An archive that is refused or full fails here.
     pub(crate) fn check_add(&self, members: &[NewMember<'_>]) -> Result<(), MpqError> {
-        self.plan_add(members).map(drop)
+        let packed = self.pack_all(members)?;
+        self.plan_add(members, &packed).map(drop)
     }
 
-    /// The tables after adding `members`, and where everything goes.
-    fn plan_add(&self, members: &[NewMember<'_>]) -> Result<AddPlan, MpqError> {
+    /// Each member as [`pack`] stores it in this archive.
+    fn pack_all(&self, members: &[NewMember<'_>]) -> Result<Vec<Packed>, MpqError> {
+        members
+            .iter()
+            .map(|member| pack(member.data, self.sector as usize))
+            .collect()
+    }
+
+    /// The tables after adding `members` as `packed`, and where everything goes.
+    fn plan_add(&self, members: &[NewMember<'_>], packed: &[Packed]) -> Result<AddPlan, MpqError> {
         let mut end = self.file.metadata()?.len();
         let mut hashes = self.hashes.clone();
         let mut blocks = self.blocks.clone();
         let mut offsets = Vec::with_capacity(members.len());
-        for member in members {
+        for (member, packed) in members.iter().zip(packed) {
             let size = u32::try_from(member.data.len()).map_err(|_| MpqError::Unsupported)?;
+            let stored = u32::try_from(packed.bytes.len()).map_err(|_| MpqError::Unsupported)?;
             let offset = u32::try_from(end).map_err(|_| MpqError::Format)?;
             offsets.push(end);
-            end += u64::from(size);
+            end += u64::from(stored);
             let block = u32::try_from(blocks.len()).map_err(|_| MpqError::Format)?;
             blocks.push(BlockEntry {
                 offset,
-                stored: size,
+                stored,
                 size,
-                flags: EXISTS,
+                flags: packed.flags,
             });
             let slot = insertion_slot(&hashes, member.name).ok_or(MpqError::Full)?;
             hashes[slot] = HashEntry {
@@ -400,17 +488,19 @@ impl Archive {
         })
     }
 
-    /// Add `members`, stored, replacing any with the same name: the data
-    /// after the archive's end, then the new tables, then the header.
+    /// Add `members` as [`pack`] stores them, replacing any with the same
+    /// name: the data after the archive's end, then the new tables, then
+    /// the header.
     pub(crate) fn add(&mut self, members: &[NewMember<'_>]) -> Result<(), MpqError> {
+        let packed = self.pack_all(members)?;
         let AddPlan {
             hashes,
             blocks,
             offsets,
             hash_at,
-        } = self.plan_add(members)?;
-        for (member, offset) in members.iter().zip(offsets) {
-            self.file.write_all_at(member.data, offset)?;
+        } = self.plan_add(members, &packed)?;
+        for (packed, offset) in packed.iter().zip(offsets) {
+            self.file.write_all_at(&packed.bytes, offset)?;
         }
         let mut hash_words: Vec<u32> = hashes
             .iter()
@@ -454,6 +544,189 @@ impl Archive {
         self.blocks = blocks;
         Ok(())
     }
+}
+
+/// A member's stored bytes and its block flags.
+struct Packed {
+    /// The key and the owner name go in as members too: wiped after use.
+    bytes: Zeroizing<Vec<u8>>,
+    flags: u32,
+}
+
+/// `data` as Blizzard's installer (its Storm, with zlib 1.2.3) stores an
+/// added member, found from a real Blizzard install:
+/// every sector of the 45 sectored members it adds had the same size.
+/// - A member of one sector or less: one compressed unit ([`unit`]).
+/// - A larger one: sectors of `sector` bytes, each a [`unit`], after a
+///   table of their offsets, then a checksum block ([`checksums`]). The
+///   table has one more entry than the sectors need: the end of that block.
+///   Two Wine runs of Blizzard's installer (2026-11-08) wrote the same bytes
+///   as this for each of the 46 members it adds, the checksum blocks too.
+fn pack(data: &[u8], sector: usize) -> Result<Packed, MpqError> {
+    if data.len() <= sector {
+        return Ok(Packed {
+            bytes: unit(data)?,
+            flags: EXISTS | COMPRESSED | SINGLE_UNIT,
+        });
+    }
+    let sectors = data.len().div_ceil(sector);
+    let mut table = Vec::with_capacity(sectors + 2);
+    let mut sums = Vec::with_capacity(sectors);
+    let mut body = Zeroizing::new(Vec::with_capacity(data.len()));
+    let start = (sectors + 2) * 4;
+    for chunk in data.chunks(sector) {
+        table.push(u32::try_from(start + body.len()).map_err(|_| MpqError::Unsupported)?);
+        let stored = unit(chunk)?;
+        sums.push(if stored.len() == chunk.len() {
+            adler32(chunk)
+        } else {
+            0
+        });
+        body.extend_from_slice(&stored);
+    }
+    let checksums = checksums(&sums);
+    let to = |at: usize| u32::try_from(start + at).map_err(|_| MpqError::Unsupported);
+    table.extend([to(body.len())?, to(body.len() + checksums.len())?]);
+    body.extend_from_slice(&checksums);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(start + body.len()));
+    bytes.extend(words_to_bytes(&table));
+    bytes.extend_from_slice(&body);
+    Ok(Packed {
+        bytes,
+        flags: EXISTS | COMPRESSED,
+    })
+}
+
+/// One compressed unit as Storm writes it: the zlib mask byte and zlib's
+/// deflate at level 6, its window as large as the unit needs (Storm's rule;
+/// zlib takes 8 bits as 9); the bytes as they are when that is not smaller.
+fn unit(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, MpqError> {
+    let window = match data.len() {
+        0..=0x200 => 9,
+        0x201..=0x400 => 10,
+        0x401..=0x800 => 11,
+        0x801..=0x1000 => 12,
+        0x1001..=0x2000 => 13,
+        0x2001..=0x4000 => 14,
+        _ => 15,
+    };
+    let mut deflate = Compress::new_with_window_bits(Compression::new(6), true, window);
+    let mut packed = Zeroizing::new(Vec::with_capacity(data.len() + 64));
+    packed.push(0x02);
+    loop {
+        let rest = &data[deflate.total_in() as usize..];
+        let status = deflate
+            .compress_vec(rest, &mut packed, FlushCompress::Finish)
+            .map_err(|_| MpqError::Unsupported)?;
+        if status == flate2::Status::StreamEnd {
+            break;
+        }
+        let more = packed.len().max(64);
+        packed.reserve(more);
+    }
+    Ok(if packed.len() < data.len() {
+        packed
+    } else {
+        Zeroizing::new(data.to_vec())
+    })
+}
+
+/// The checksum block of a member in sectors, as Blizzard's installer writes
+/// it: one word for each sector, the [`adler32`] of a sector stored as it is
+/// and 0 for a compressed one; nothing when all are 0. The words go in
+/// Storm's sparse form ([`sparse`]) after its mask byte 0x20, or as they
+/// are when that is not smaller (the rule of [`unit`]; a guess: no member
+/// of the installs had a block that did not get smaller).
+fn checksums(sums: &[u32]) -> Vec<u8> {
+    if sums.iter().all(|&sum| sum == 0) {
+        return Vec::new();
+    }
+    let words = words_to_bytes(sums);
+    let mut packed = vec![0x20];
+    packed.extend(sparse(&words));
+    if packed.len() < words.len() {
+        packed
+    } else {
+        words
+    }
+}
+
+/// Adler-32 from 0 (zlib's `adler32(0, ..)`), not from zlib's usual 1.
+fn adler32(data: &[u8]) -> u32 {
+    const MODULUS: u32 = 65_521;
+    let (mut low, mut high) = (0_u32, 0_u32);
+    for chunk in data.chunks(5_552) {
+        for &byte in chunk {
+            low += u32::from(byte);
+            high += low;
+        }
+        low %= MODULUS;
+        high %= MODULUS;
+    }
+    high << 16 | low
+}
+
+/// Storm's sparse compression: the size as a big-endian word, then runs.
+/// A byte `n` below 0x80 is `n + 3` zero bytes; a byte `0x80 | n` is the
+/// next `n + 1` bytes as they are. Up to 2 zero bytes between other bytes
+/// stay in a literal run. Runs are as long as possible from the start: a
+/// literal run of 0x81 bytes is written as 1 byte and then 0x80 bytes, and a
+/// zero run of 131 to 133 bytes as 3 bytes and then the rest, so that no
+/// run is shorter than its form allows. 1 or 2 zero bytes at the very end
+/// join the literal run before them (a guess: no install had that case).
+/// Checked against every checksum block of the two Wine installs.
+fn sparse(data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    let mut at = 0;
+    while at < data.len() {
+        // The literal bytes up to the next run of 3 or more zeros, and that run.
+        let mut literal_end = at;
+        let mut scan = at;
+        while scan < data.len() {
+            if data[scan] != 0 {
+                scan += 1;
+                literal_end = scan;
+                continue;
+            }
+            let zeros = data[scan..].iter().take_while(|&&byte| byte == 0).count();
+            if zeros >= 3 {
+                break;
+            }
+            scan += zeros;
+            if scan == data.len() {
+                literal_end = scan;
+            }
+        }
+        let mut literal = &data[at..literal_end];
+        while literal.len() > 0x81 {
+            out.push(0xff);
+            out.extend_from_slice(&literal[..0x80]);
+            literal = &literal[0x80..];
+        }
+        if literal.len() == 0x81 {
+            out.extend([0x80, literal[0]]);
+            literal = &literal[1..];
+        }
+        if !literal.is_empty() {
+            out.push(0x80 | (literal.len() - 1) as u8);
+            out.extend_from_slice(literal);
+        }
+        at = literal_end;
+        let mut zeros = data[at..].iter().take_while(|&&byte| byte == 0).count();
+        at += zeros;
+        while zeros > 0x85 {
+            out.push(0x7f);
+            zeros -= 0x82;
+        }
+        if zeros > 0x82 {
+            out.push(0);
+            zeros -= 3;
+        }
+        if zeros >= 3 {
+            out.push((zeros - 3) as u8);
+        }
+    }
+    out
 }
 
 /// The entry `name` replaces, or the first free one on its probe path.
@@ -702,6 +975,287 @@ pub(crate) mod tests {
         let (_file, before) = open(&stopped);
         assert_eq!(before.member("a.dll").unwrap(), first);
         assert!(!before.contains("b.dll"));
+    }
+
+    #[test]
+    fn raw_members_hash_the_stored_bytes_of_each_named_block() {
+        let stored = payload(3_000, 10);
+        let packed = payload(20_000, 11);
+        let bytes = build(&[("a.dll", &stored, false), ("b.dll", &packed, true)], 8, 3);
+        let (file, mut archive) = open(&bytes);
+        let mut seen = Vec::new();
+        let members = archive
+            .raw_members(&|| false, &mut |done| seen.push(done))
+            .unwrap();
+        assert_eq!(members.len(), 2);
+        let a = members
+            .iter()
+            .find(|member| (member.hash_a, member.hash_b) == (hash("a.dll", 1), hash("a.dll", 2)))
+            .unwrap();
+        assert_eq!(a.size, 3_000);
+        assert_eq!(a.flags, EXISTS);
+        assert_eq!(a.sha256_raw, <[u8; 32]>::from(Sha256::digest(&stored)));
+        // The zlib member: the hash of its stored (packed) bytes, not of
+        // its data.
+        let b = members.iter().find(|member| member.size == 20_000).unwrap();
+        assert_eq!(b.flags, EXISTS | COMPRESSED);
+        assert_ne!(b.sha256_raw, <[u8; 32]>::from(Sha256::digest(&packed)));
+        assert!(members.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            seen.last().copied(),
+            Some(
+                archive
+                    .blocks
+                    .iter()
+                    .map(|block| u64::from(block.stored))
+                    .sum()
+            )
+        );
+        // A replaced member: only the block its entry names now counts.
+        archive
+            .add(&[NewMember {
+                name: "a.dll",
+                data: b"new",
+            }])
+            .unwrap();
+        let reopened = Archive::open(file.reopen().unwrap()).unwrap();
+        let after = reopened.raw_members(&|| false, &mut |_| {}).unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(after.contains(b));
+        assert!(after.iter().any(|member| member.size == 3
+            && member.sha256_raw == <[u8; 32]>::from(Sha256::digest(b"new"))));
+        assert_eq!(
+            reopened.raw_members(&|| true, &mut |_| {}).unwrap_err(),
+            MpqError::Stopped
+        );
+    }
+
+    /// Bytes that do not pack (xorshift).
+    fn noise(length: usize, mut seed: u64) -> Vec<u8> {
+        (0..length)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect()
+    }
+
+    /// Text that zlib packs, but not to nothing.
+    fn text(length: usize) -> Vec<u8> {
+        (0..)
+            .flat_map(|i: u64| format!("{} {};", i % 97, (i * i) % 1009).into_bytes())
+            .take(length)
+            .collect()
+    }
+
+    #[test]
+    fn a_unit_is_the_c_zlib_s_deflate_as_storm_writes_it() {
+        // zlib 1.2.3 (the zlib in Blizzard's installer), level 6, a 12-bit
+        // window, after the mask byte; neither miniz_oxide nor zlib-ng
+        // writes these bytes.
+        let packed = unit(&text(4096)).unwrap();
+        assert_eq!(packed.len(), 1998);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&*packed)),
+            "0839d8e73c84f796daec701bdb41dd499e844b334efe415ec916e44239b712cf"
+        );
+        // Bytes that do not get smaller stay as they are.
+        let noise = noise(4096, 12);
+        assert_eq!(*unit(&noise).unwrap(), noise);
+    }
+
+    #[test]
+    fn added_members_are_packed_as_blizzard_s_installer_packs_them() {
+        let bytes = build(&[("a.dll", &payload(100, 1), false)], 8, 3);
+        let (file, mut archive) = open(&bytes);
+        let mut large = text(3 * 4096);
+        large.extend(noise(4096, 13));
+        large.extend(noise(57, 14));
+        let small = text(2_000);
+        archive
+            .add(&[
+                NewMember {
+                    name: "large.dll",
+                    data: &large,
+                },
+                NewMember {
+                    name: "small.pif",
+                    data: &small,
+                },
+            ])
+            .unwrap();
+        let reopened = Archive::open(file.reopen().unwrap()).unwrap();
+        assert_eq!(reopened.member("large.dll").unwrap(), large);
+        assert_eq!(reopened.member("small.pif").unwrap(), small);
+        let block = reopened.block("large.dll").unwrap();
+        assert_eq!(block.flags, EXISTS | COMPRESSED);
+        let raw = reopened
+            .read(u64::from(block.offset), u64::from(block.stored))
+            .unwrap();
+        let words: Vec<u32> = raw[..7 * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        // Five sectors, six offsets and the end of the checksum block.
+        assert_eq!(words[0], 7 * 4);
+        assert_eq!(words[6], block.stored);
+        // The noise sector as it is, the short last one too (not smaller);
+        // so these two have checksums.
+        assert_eq!(words[4] - words[3], 4096);
+        assert_eq!(words[5] - words[4], 57);
+        assert_eq!(
+            raw[words[5] as usize..],
+            checksums(&[0, 0, 0, adler32(&noise(4096, 13)), adler32(&noise(57, 14))])
+        );
+        let small = reopened.block("small.pif").unwrap();
+        assert_eq!(small.flags, EXISTS | COMPRESSED | SINGLE_UNIT);
+        assert!(small.stored < small.size);
+    }
+
+    #[test]
+    fn raw_members_hash_the_checksum_block_too() {
+        let mut data = text(3 * 4096);
+        data.extend(noise(1_000, 15));
+        let packed = pack(&data, 4096).unwrap();
+        let listed = |stored: &[u8]| {
+            let bytes = build(&[("a.dll", b"x", false)], 8, 3);
+            let (file, archive) = open(&bytes);
+            drop(archive);
+            // The packed member at the end, then its block in place of a.dll's.
+            let mut all = std::fs::read(file.path()).unwrap();
+            let offset = all.len() as u32;
+            all.extend_from_slice(stored);
+            let (_file, mut archive) = open(&all);
+            archive.blocks[0] = BlockEntry {
+                offset,
+                stored: stored.len() as u32,
+                size: data.len() as u32,
+                flags: EXISTS | COMPRESSED,
+            };
+            archive.raw_members(&|| false, &mut |_| {}).unwrap()[0]
+        };
+        let mut changed = packed.bytes.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        assert_ne!(listed(&packed.bytes), listed(&changed));
+    }
+
+    #[test]
+    fn checksum_blocks_are_the_ones_blizzard_s_installer_wrote() {
+        // Words and blocks of members that Blizzard's installer added in
+        // two Wine runs (2026-11-08); the long blocks by their length and
+        // first 20 bytes.
+        let sums = |count: usize, set: &[(usize, u32)]| {
+            let mut sums = vec![0; count];
+            for &(at, sum) in set {
+                sums[at] = sum;
+            }
+            sums
+        };
+        let hex = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        for (count, set, block) in [
+            (14, &[(13, 0xbd49_1124)][..], "20000000383183241149bd"),
+            (65, &[(54, 0x04f4_f2c8)], "20000001047f5383c8f2f40425"),
+            (
+                245,
+                &[(244, 0xbf4b_1130)],
+                "20000003d47f7f7f7f7f7f7f3f8330114bbf",
+            ),
+            (
+                288,
+                &[(287, 0xac1e_10e3)],
+                "20000004807f7f7f7f7f7f7f7f6983e3101eac",
+            ),
+        ] {
+            assert_eq!(hex(&checksums(&sums(count, set))), block);
+        }
+        for (count, set, length, head) in [
+            (
+                76,
+                &[
+                    (2, 0x732e_4c3b),
+                    (11, 0x9bbb_dcdf),
+                    (12, 0x6f40_035d),
+                    (13, 0xa426_1df3),
+                    (68, 0xae8c_ee20),
+                    (69, 0x9984_16e6),
+                    (73, 0xfa62_daee),
+                    (74, 0x4189_1e39),
+                    (75, 0xd254_4a6c),
+                ][..],
+                50,
+                "200000013005833b4c2e731d8bdfdcbb9b5d0340",
+            ),
+            (
+                104,
+                &[
+                    (21, 0x86a1_dca9),
+                    (22, 0x687b_e62e),
+                    (23, 0xa2ce_f702),
+                    (24, 0x6376_16b9),
+                    (96, 0xae8c_ee20),
+                    (97, 0x9984_16e6),
+                    (101, 0xfa62_daee),
+                    (102, 0x4189_1e39),
+                    (103, 0xd198_4a2e),
+                ],
+                49,
+                "20000001a0518fa9dca1862ee67b6802f7cea2b9",
+            ),
+        ] {
+            let block = checksums(&sums(count, set));
+            assert_eq!((block.len(), hex(&block[..20])), (length, head.to_owned()));
+        }
+        // No raw sector, no block.
+        assert!(checksums(&[0; 9]).is_empty());
+        // Adler-32 from 0, as zlib's adler32(0, ..) gives it.
+        assert_eq!(adler32(b"Wikipedia"), 0x11dd_0397);
+        let long: Vec<u8> = (0..40).flat_map(|_| 0..=255_u8).collect();
+        assert_eq!(adler32(&long), 0xcc75_ed1d);
+    }
+
+    #[test]
+    fn sparse_runs_have_their_longest_forms() {
+        let unpack = |packed: &[u8]| {
+            let size = u32::from_be_bytes(packed[..4].try_into().unwrap()) as usize;
+            let (mut out, mut at) = (Vec::new(), 4);
+            while at < packed.len() {
+                let byte = packed[at] as usize;
+                at += 1;
+                if byte & 0x80 != 0 {
+                    let count = (byte & 0x7f) + 1;
+                    out.extend_from_slice(&packed[at..at + count]);
+                    at += count;
+                } else {
+                    out.extend(std::iter::repeat_n(0, byte + 3));
+                }
+            }
+            assert_eq!(out.len(), size);
+            out
+        };
+        let mut data = vec![1_u8; 0x81];
+        data.extend([0; 132]);
+        data.extend([5, 0, 0, 6, 0, 0]);
+        let packed = sparse(&data);
+        assert_eq!(unpack(&packed), data);
+        assert_eq!(packed[4..6], [0x80, 1]);
+        assert_eq!(packed[6], 0xff);
+        // 132 zeros: 3, then 129.
+        assert_eq!(packed[6 + 1 + 0x80..6 + 1 + 0x80 + 2], [0, 126]);
+        // Short zero runs stay in the literal run, also at the end.
+        assert_eq!(packed[6 + 1 + 0x80 + 2..], [0x85, 5, 0, 0, 6, 0, 0]);
+        for length in 0..300 {
+            let data: Vec<u8> = (0..length).map(|at| u8::from(at % 7 == 0)).collect();
+            assert_eq!(unpack(&sparse(&data)), data);
+        }
     }
 
     #[test]
