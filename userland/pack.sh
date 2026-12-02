@@ -200,6 +200,8 @@ def find(soname):
     sys.exit(f'{soname} is not in the tree')
 
 critical = [loader, 'etc/userland.env', 'etc/nsswitch.conf', 'etc/ssl/certs/ca-certificates.crt']
+if glibc_record:
+    critical.extend(p for p in json.load(open(glibc_record))['files'] if p.startswith('usr/lib/locale/'))
 programs = in_tree(env.get('LD_PRELOAD', ''))
 queue = collections.deque(engine_needed.split())
 for p in dict.fromkeys(programs):

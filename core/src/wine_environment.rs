@@ -269,6 +269,11 @@ pub(crate) fn compose_on(
     // start after the runtime changed, say) would open Gecko's dialog, which
     // nobody can answer on Android.
     if android {
+        // Wine derives its Windows system code page from LC_CTYPE. Keep the
+        // UI language in LANG, while supporting the CN client's GBK strings.
+        environment
+            .entry(OsString::from("LC_CTYPE"))
+            .or_insert_with(|| OsString::from("zh_CN.UTF-8"));
         match environment.get_mut(OsStr::new("WINEDLLOVERRIDES")) {
             Some(overrides) => overrides.push(ANDROID_DLL_OVERRIDES),
             None => {
@@ -298,6 +303,17 @@ mod tests {
             .iter()
             .find(|(key, _)| key == name)
             .and_then(|(_, value)| value.to_str())
+    }
+
+    #[test]
+    fn android_uses_chinese_system_code_page_without_changing_the_ui_language() {
+        let settings = [Setting::new("LANG", "C.UTF-8", Kind::Default)];
+        let android = compose_on(host(&[("LC_ALL", "C"), ("LC_CTYPE", "C")]), &settings, true);
+        assert_eq!(get(&android, "LC_CTYPE"), Some("zh_CN.UTF-8"));
+        assert_eq!(get(&android, "LANG"), Some("C.UTF-8"));
+        assert_eq!(get(&android, "LC_ALL"), None);
+        let desktop = compose_on(host(&[]), &settings, false);
+        assert_eq!(get(&desktop, "LC_CTYPE"), None);
     }
 
     #[test]
