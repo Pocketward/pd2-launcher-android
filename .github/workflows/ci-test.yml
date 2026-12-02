@@ -1,0 +1,103 @@
+# The test of the public CI before a merge (scripts/export-android.sh --test-branch puts this file
+# into the exported tree as .github/workflows/ci-test.yml, on the branch test/ci only; it is never
+# on main): build.yml for the pushed commit, as the release workflow calls it, then the release
+# APK as release.yml's apk job builds it, signed with the release key of the environment test-build
+# (which allows the branches test/**), so it installs over Stable like a test build, shown as
+# "<version> (test ci)". The APK and its SHA-256 are an artifact of the run for 7 days. No draft,
+# no release.
+name: CI test
+
+on:
+  push:
+    branches: [test/ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-ci
+  cancel-in-progress: false
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build.yml
+    with:
+      commit: ${{ github.sha }}
+
+  apk:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # The release key's secrets are the environment's, so no other job can read them.
+    environment: test-build
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-sdk
+
+      - name: Pull the userland, the runtime and the system-driver servers
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          containers/part-image.sh login
+          containers/part-image.sh fetch --need userland runtime devdriver
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine
+          path: ${{ runner.temp }}/in
+
+      - name: Unpack the attested engine
+        run: tar --zstd -xf "$RUNNER_TEMP/in/engine.tar.zst" -C ~
+
+      - name: Restore the Gradle cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/pd2-android/gradle/caches
+            ~/.cache/pd2-android/gradle/wrapper
+          key: gradle-release-${{ hashFiles('gradle/verification-metadata.xml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'build.gradle.kts', 'settings.gradle.kts') }}
+          restore-keys: gradle-release-
+
+      - name: Write the release key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          [[ -n $KEYSTORE_BASE64 && -n $KEYSTORE_PASSWORD && -n $KEY_ALIAS ]] ||
+            { echo "the release key's secrets are not set" >&2; exit 1; }
+          signing=$RUNNER_TEMP/signing
+          install -d -m 0700 "$signing"
+          umask 077
+          base64 --decode <<<"$KEYSTORE_BASE64" > "$signing/release.jks"
+          printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEYSTORE_PASSWORD" > "$signing/release-signing.properties"
+          echo "PD2_RELEASE_SIGNING_DIR=$signing" >> "$GITHUB_ENV"
+
+      - name: Build the release APK
+        run: PD2_GRADLE_ON_HOST=1 PD2_TEST_BUILD=ci ./build.sh release
+
+      - name: Remove the release key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
+
+      - name: Collect the APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp build/outputs/app-release.apk "$RUNNER_TEMP/out/pd2-launcher-ci-test.apk"
+          (cd "$RUNNER_TEMP/out" && sha256sum pd2-launcher-ci-test.apk | tee pd2-launcher-ci-test.apk.sha256)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pd2-launcher-ci-test
+          path: ${{ runner.temp }}/out
+          retention-days: 7
