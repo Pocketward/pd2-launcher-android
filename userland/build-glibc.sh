@@ -15,7 +15,7 @@
 #   - debug info is stripped (strip --strip-debug), as Debian ships libc6
 #   - writes the cache's work/glibc.json (BUILDINFO fields, patch SHA-256s, SHA-256 of every
 #     installed file), which pack.sh puts into manifest.json and check-tree.sh verifies
-# Headers, static libraries, programs (libc-bin) and locale data are not installed.
+# Headers, static libraries and programs (libc-bin) are not installed.
 # `build-glibc.sh --identity` prints the lines of glibc/out/BUILDINFO that decide the reuse, on the
 # host, before any build (the release workflow's cache key).
 set -euo pipefail
@@ -92,6 +92,14 @@ while IFS= read -r -d '' f; do
 done < <(find "$inst/usr/lib/aarch64-linux-gnu/gconv" -type f -print0 | sort -z)
 
 put "$inst/etc/rpc" etc/rpc
+
+# Keep the generated locales with their glibc provenance and integrity hashes.
+rm -rf "$root/usr/lib/locale"
+while IFS= read -r -d '' f; do
+    rel="usr/lib/locale/${f#"$inst/usr/lib/locale/"}"
+    mkdir -p "$(dirname "$root/$rel")"
+    put "$f" "$rel"
+done < <(find "$inst/usr/lib/locale" -type f -print0 | sort -z)
 # Read only by ldconfig, which does not run here; it names Debian's /usr/lib paths.
 rm -f "$root/etc/ld.so.conf.d/aarch64-linux-gnu.conf"
 rmdir --ignore-fail-on-non-empty "$root/etc/ld.so.conf.d" 2>/dev/null || true
