@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use super::{
     keystore,
-    mpq::{Archive, MpqError, NewMember},
+    mpq::{Archive, MpqError, NewMember, Storage},
     script::Operation,
 };
 use crate::safe_fs::Directory;
@@ -170,7 +170,11 @@ pub(crate) fn run(
     let (container, members) = archive_members(tome, plan, key)?;
     let new: Vec<NewMember<'_>> = members
         .iter()
-        .map(|(name, data)| NewMember { name, data })
+        .map(|member| NewMember {
+            name: &member.name,
+            data: &member.data,
+            storage: member.storage,
+        })
         .collect();
     let made_by_plan = plan
         .iter()
@@ -216,8 +220,13 @@ pub(crate) fn run(
     Ok(())
 }
 
-/// A member for the archive, wiped when dropped.
-type ArchiveMember = (String, Zeroizing<Vec<u8>>);
+/// A member for the archive, wiped when dropped. The installation plan
+/// chooses its storage: assets are compressed; license records are stored.
+struct ArchiveMember {
+    name: String,
+    data: Zeroizing<Vec<u8>>,
+    storage: Storage,
+}
 
 /// The archive the plan adds to, and its members: the Tome's, the wrapped
 /// key and the wrapped owner name.
@@ -241,7 +250,11 @@ fn archive_members<'p>(
                     return Err(NativeError::Plan("a member of another size"));
                 }
                 container = Some(into);
-                members.push((to.clone(), data));
+                members.push(ArchiveMember {
+                    name: to.clone(),
+                    data,
+                    storage: Storage::Compressed,
+                });
             }
             Operation::Key {
                 container: into,
@@ -249,17 +262,22 @@ fn archive_members<'p>(
                 ..
             } => {
                 container = Some(into);
-                members.push((name.clone(), Zeroizing::new(keystore::wrap(key))));
+                members.push(ArchiveMember {
+                    name: name.clone(),
+                    data: Zeroizing::new(keystore::wrap(key)),
+                    storage: Storage::Stored,
+                });
             }
             Operation::Owner {
                 container: into,
                 into: name,
             } => {
                 container = Some(into);
-                members.push((
-                    name.clone(),
-                    Zeroizing::new(keystore::wrap(keystore::OWNER.as_bytes())),
-                ));
+                members.push(ArchiveMember {
+                    name: name.clone(),
+                    data: Zeroizing::new(keystore::wrap(keystore::OWNER.as_bytes())),
+                    storage: Storage::Stored,
+                });
             }
             Operation::Delete { .. } | Operation::Extract { .. } => {}
         }
@@ -427,6 +445,19 @@ mod tests {
             archive.member(keystore::OWNER_MEMBER).unwrap(),
             keystore::wrap(b"Player")
         );
+        let stored = archive.raw_members(&|| false, &mut |_| {}).unwrap();
+        for name in [keystore::BASE_KEY_MEMBER, keystore::OWNER_MEMBER] {
+            let record = stored
+                .iter()
+                .find(|record| {
+                    record.hash_a == super::super::mpq::hash(name, 1)
+                        && record.hash_b == super::super::mpq::hash(name, 2)
+                })
+                .unwrap();
+            // Battle.net's license reader needs stored records, including
+            // when compression would leave their payload bytes unchanged.
+            assert_eq!(record.flags, 0x8000_0000, "{name}");
+        }
         let total = game_archive.len() as u64 + 500 + 300;
         assert_eq!(seen.last(), Some(&(total, total)));
     }

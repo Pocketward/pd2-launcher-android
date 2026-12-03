@@ -2777,14 +2777,10 @@ class SessionService : Service() {
         }) { sendCommand(Command.InstallProjectDiablo) }
     }
 
-    /**
-     * The game's sound follows the app's visibility and the Launcher's "Sound in background"
-     * setting; it holds audio focus only while the Game client runs.
-     */
+    /** The game's sound follows the app's visibility and its "Sound in background" setting. */
     private fun applyBackgroundSound() {
-        val snapshot = _status.value.snapshot
-        val setting = snapshot?.settings?.soundInBackground ?: true
-        game.setBackground(!appForeground, setting, gameRunning = snapshot?.game == Game.RUNNING || _status.value.launcherGame)
+        val setting = _status.value.snapshot?.settings?.soundInBackground ?: true
+        game.setBackground(!appForeground, setting)
     }
 
     /**
@@ -3394,12 +3390,6 @@ class SessionService : Service() {
             service.post { service.applyBackgroundSound() }
             // Closed with nothing running: the session ends at once.
             if (!foreground && closed) service.post { service.stopWhenIdle() }
-        }
-
-        /** Returning interaction to a visible game can recover audio without an onStart/onStop. */
-        fun recoverGameAudioFocus() {
-            val service = running ?: return
-            service.post { service.game.recoverAudioFocus() }
         }
 
         /**

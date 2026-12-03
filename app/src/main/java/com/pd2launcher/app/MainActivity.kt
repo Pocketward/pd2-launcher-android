@@ -1263,16 +1263,6 @@ class MainActivity : ComponentActivity() {
         SessionService.appForeground(false, closed = closing || isFinishing)
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) SessionService.recoverGameAudioFocus()
-    }
-
-    override fun onUserInteraction() {
-        super.onUserInteraction()
-        SessionService.recoverGameAudioFocus()
-    }
-
     /**
      * The activity became the top resumed one, or no longer is ([top]): on a phone with two
      * displays, or with another app's window over it, the input goes elsewhere. In game-view.log.
@@ -1281,7 +1271,6 @@ class MainActivity : ComponentActivity() {
         super.onTopResumedActivityChanged(top)
         GameViewLog.topResumed = top
         GameViewLog.line(GameViewLines.topResumed(top))
-        if (top) SessionService.recoverGameAudioFocus()
     }
 
     override fun onDestroy() {

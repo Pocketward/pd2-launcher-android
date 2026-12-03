@@ -94,22 +94,11 @@ class GameEnvironment(
     private var audio: GameAudio? = null
     @Volatile private var inBackground = false
     @Volatile private var soundInBackground = true
-    @Volatile private var gameRunning = false
-
-    /**
-     * The game's sound is muted while the app is in the background and "Sound in background" is
-     * off; it holds audio focus only while the Game client runs ([gameRunning]).
-     */
-    fun setBackground(inBackground: Boolean, soundInBackground: Boolean, gameRunning: Boolean) {
+    /** The background-sound setting affects only this game's output, never other apps. */
+    fun setBackground(inBackground: Boolean, soundInBackground: Boolean) {
         this.inBackground = inBackground
         this.soundInBackground = soundInBackground
-        this.gameRunning = gameRunning
-        audio?.setBackground(inBackground, soundInBackground, gameRunning)
-    }
-
-    /** The player returned to the game's window, which may have stayed visible on another display. */
-    fun recoverAudioFocus() {
-        audio?.recoverFocus()
+        audio?.setBackground(inBackground, soundInBackground)
     }
 
     /** Whether the X screen is up: Play and Install need it; a lone relay does not count. */
@@ -186,8 +175,8 @@ class GameEnvironment(
             _framebuffer.value = framebuffer
 
             // Before any Wine process of the game: Wine's ALSA output finds its configuration and the ring.
-            audio = GameAudio(context, paths.soundRing, paths.alsaConfig, paths.alsaPlugin, log).also {
-                it.setBackground(inBackground, soundInBackground, gameRunning)
+            audio = GameAudio(paths.soundRing, paths.alsaConfig, paths.alsaPlugin, log).also {
+                it.setBackground(inBackground, soundInBackground)
                 it.start()
             }
             val r = startInput(bin, env)

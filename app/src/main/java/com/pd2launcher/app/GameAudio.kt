@@ -1,9 +1,5 @@
 package com.pd2launcher.app
 
-import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.util.Log
 import java.io.File
 
@@ -70,67 +66,26 @@ object GameSound {
  * [ring] and [config] are in the session's runtime folder; [plugin] is the runtime's ALSA plugin.
  */
 class GameAudio(
-    context: Context,
     private val ring: File,
     private val config: File,
     private val plugin: File,
     private val log: (String) -> Unit,
 ) {
-    private val audioManager = context.getSystemService(AudioManager::class.java)
     @Volatile private var handle = 0L
     private var stats: Thread? = null
-    private val attributes = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_GAME)
-        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-        .build()
-    // Audio focus: guarded by this object; the focus listener runs on the main thread.
-    private var focus: AudioFocusRequest? = null
-    private val focusState = GameAudioFocus(
-        acquire = {
-            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attributes)
-                .setOnAudioFocusChangeListener(::onFocusChange)
-                .build()
-            val granted = audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            if (granted) focus = request
-            log("audio: focus ${if (granted) "granted" else "not granted"}")
-            granted
-        },
-        release = {
-            focus?.let { audioManager.abandonAudioFocusRequest(it) }
-            focus = null
-        },
-    )
+    // Other apps keep playing: this output never requests Android audio focus.
+    private var muted = false
 
-    /** Under the lock: [stop] clears [handle] under it too, so the player is never used once freed. */
+    /** Under the same lock as [stop], so the player is never used once freed. */
     private fun applyVolume() {
         val h = handle
-        if (h != 0L) GameSound.nativeSetMuted(h, focusState.muted)
+        if (h != 0L) GameSound.nativeSetMuted(h, muted)
     }
 
     @Synchronized
-    fun setBackground(inBackground: Boolean, soundInBackground: Boolean, gameRunning: Boolean) {
-        focusState.setBackground(inBackground, soundInBackground, gameRunning)
+    fun setBackground(inBackground: Boolean, soundInBackground: Boolean) {
+        muted = inBackground && !soundInBackground
         applyVolume()
-    }
-
-    /** Reacquires audio focus when the player returns to an already visible game. */
-    @Synchronized
-    fun recoverFocus() {
-        if (focusState.recover()) applyVolume()
-    }
-
-    private fun onFocusChange(change: Int) {
-        synchronized(this) {
-            val state = when (change) {
-                AudioManager.AUDIOFOCUS_GAIN -> GameAudioFocus.Change.GAINED
-                AudioManager.AUDIOFOCUS_LOSS -> GameAudioFocus.Change.LOST
-                else -> GameAudioFocus.Change.TRANSIENT_LOSS
-            }
-            focusState.changed(state)
-            applyVolume()
-            log("audio: focus ${state.name.lowercase()}")
-        }
     }
 
     /**
@@ -164,7 +119,6 @@ class GameAudio(
         }
         synchronized(this) {
             handle = h
-            focusState.start()
             applyVolume()
         }
         stats = Thread({ report(h) }, "pd2-audio-stats").apply {
@@ -196,13 +150,12 @@ class GameAudio(
         }
     }
 
-    /** Stops the player and gives back audio focus (if held). */
+    /** Stops the player after its statistics thread has finished. */
     fun stop() {
         val h = handle
         if (h == 0L) return
         synchronized(this) {
             handle = 0L
-            focusState.stop()
         }
         // The statistics thread ends before the player goes: it must not read a freed player.
         stats?.interrupt()

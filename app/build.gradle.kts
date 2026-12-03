@@ -92,7 +92,7 @@ android {
         // "not compatible" refusal at install. abiFilters limits our own CMake libraries and the
         // libraries inside dependencies (zstd-jni, androidx.graphics.path) alike.
         ndk { abiFilters += "arm64-v8a" }
-        versionName = "0.4.1"
+        versionName = "0.4.2"
         // A beta build names here the Stable it was made after ("0.3.8" for 0.4.0-beta1 after 0.3.8),
         // and takes its versionCode; a Stable leaves it null ([versionCodeOf]).
         val betaBase: String? = null

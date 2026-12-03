@@ -3,8 +3,8 @@
 //! game archive in place, and listing a game archive's members as they are
 //! stored (for the game-file check).
 //!
-//! An added member is stored as Blizzard's installer stores it, so the game
-//! archives hold the same bytes as a real Blizzard install ([`pack`]).
+//! Added assets are compressed as Blizzard's installer stores them ([`pack`]).
+//! License records are stored uncompressed for Battle.net's license reader.
 //!
 //! An addition never breaks the archive: the member data goes after the
 //! archive's current end, then the new hash and block tables after it, and
@@ -168,10 +168,19 @@ struct AddPlan {
     hash_at: u64,
 }
 
-/// One member to add: its name and its whole data, which [`pack`] stores.
+/// How a new member must be stored. License records have their own reader
+/// in Battle.net and must remain uncompressed, including their block flags.
+#[derive(Clone, Copy)]
+pub(crate) enum Storage {
+    Compressed,
+    Stored,
+}
+
+/// One member to add, with the storage required by its reader.
 pub(crate) struct NewMember<'a> {
     pub(crate) name: &'a str,
     pub(crate) data: &'a [u8],
+    pub(crate) storage: Storage,
 }
 
 impl Archive {
@@ -438,11 +447,17 @@ impl Archive {
         self.plan_add(members, &packed).map(drop)
     }
 
-    /// Each member as [`pack`] stores it in this archive.
+    /// Each member in its requested storage format.
     fn pack_all(&self, members: &[NewMember<'_>]) -> Result<Vec<Packed>, MpqError> {
         members
             .iter()
-            .map(|member| pack(member.data, self.sector as usize))
+            .map(|member| match member.storage {
+                Storage::Compressed => pack(member.data, self.sector as usize),
+                Storage::Stored => Ok(Packed {
+                    bytes: Zeroizing::new(member.data.to_vec()),
+                    flags: EXISTS,
+                }),
+            })
             .collect()
     }
 
@@ -922,10 +937,12 @@ pub(crate) mod tests {
                 NewMember {
                     name: "a.dll",
                     data: &new,
+                    storage: Storage::Compressed,
                 },
                 NewMember {
                     name: r"data\global\sfx\cursor\wavindx.wav",
                     data: &key,
+                    storage: Storage::Stored,
                 },
             ])
             .unwrap();
@@ -944,6 +961,7 @@ pub(crate) mod tests {
             .add(&[NewMember {
                 name: "a.dll",
                 data: &first,
+                storage: Storage::Compressed,
             }])
             .unwrap();
         let reopened = Archive::open(file.reopen().unwrap()).unwrap();
@@ -967,6 +985,7 @@ pub(crate) mod tests {
             .add(&[NewMember {
                 name: "b.dll",
                 data: &payload(100, 8),
+                storage: Storage::Compressed,
             }])
             .unwrap();
         // The bytes as they were before the header write: the old header.
@@ -1016,6 +1035,7 @@ pub(crate) mod tests {
             .add(&[NewMember {
                 name: "a.dll",
                 data: b"new",
+                storage: Storage::Compressed,
             }])
             .unwrap();
         let reopened = Archive::open(file.reopen().unwrap()).unwrap();
@@ -1079,10 +1099,12 @@ pub(crate) mod tests {
                 NewMember {
                     name: "large.dll",
                     data: &large,
+                    storage: Storage::Compressed,
                 },
                 NewMember {
                     name: "small.pif",
                     data: &small,
+                    storage: Storage::Compressed,
                 },
             ])
             .unwrap();
@@ -1266,6 +1288,7 @@ pub(crate) mod tests {
         let new = [NewMember {
             name: "c",
             data: &data,
+            storage: Storage::Compressed,
         }];
         assert_eq!(archive.check_add(&new).unwrap_err(), MpqError::Full);
         assert_eq!(archive.add(&new).unwrap_err(), MpqError::Full);
