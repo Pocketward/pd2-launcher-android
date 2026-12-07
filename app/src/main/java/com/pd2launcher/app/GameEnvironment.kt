@@ -5,11 +5,13 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import com.pd2launcher.app.input.GameClipboard
 import com.pd2launcher.app.input.GameWindow
 import com.pd2launcher.app.input.GamepadFile
 import com.pd2launcher.app.input.PointerBounds
 import com.pd2launcher.app.input.PointerImage
+import com.pd2launcher.app.input.RelayDelivery
 import com.pd2launcher.app.input.RelaySender
 import com.pd2launcher.app.input.RelayWord
 import com.pd2launcher.app.input.RelayWords
@@ -23,9 +25,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-
-/** What the Game view drives: the X screen (and the pointer area its relay has, [pointer]) and the game's pad. */
-class GameInput(val relay: RelaySender, val gamepad: GamepadFile, val pointer: PointerBounds)
 
 /**
  * The Android game environment's own programs:
@@ -88,7 +87,7 @@ class GameEnvironment(
     @Volatile private var xvfb: OwnedProcess? = null
     @Volatile private var relay: OwnedProcess? = null
     private var screen: Framebuffer? = null
-    private var relaySocket: ParcelFileDescriptor? = null
+    private var ownedInput: GameInput? = null
     /** The app's copy of the X socket, from its bind until Xvfb has it ([XSocket]). */
     private var listener: ParcelFileDescriptor? = null
     private var audio: GameAudio? = null
@@ -116,8 +115,8 @@ class GameEnvironment(
             log("game environment already running")
             return
         }
-        // Xvfb ended but the relay, the sound or the vtest server is left: those go before it starts whole again.
-        if (relay != null || audio != null || vtest != null) stop()
+        // Close any input or other resources left after Xvfb before starting a new environment.
+        if (ownedInput != null || relay != null || audio != null || vtest != null) stop()
         paths.createFolders()
         paths.framebuffer.delete()
         // The libhybris route's status lines are those of this game environment's games only.
@@ -217,10 +216,29 @@ class GameEnvironment(
             pair.child.close()
         }
         relay = r
-        relaySocket = pair.app
-        _input.value = GameInput(RelaySender(ParcelFileDescriptor.AutoCloseOutputStream(pair.app)), gamepad, PointerBounds())
-        watchWindows(pair.app)
+        val reader = FileInputStream(pair.app.fileDescriptor)
+        val sender = RelaySender(ParcelFileDescriptor.AutoCloseOutputStream(pair.app))
+        val game = GameInput(RelayDelivery(sender::send) { closeRelaySocket(pair.app) }, gamepad)
+        ownedInput = game
+        synchronized(relayReports) {
+            clearRelayReports()
+            _input.value = game
+        }
+        watchWindows(reader, game)
         return r
+    }
+
+    private fun closeRelaySocket(socket: ParcelFileDescriptor) {
+        try {
+            // Wake the writer and reader if either is already blocked in a socket operation.
+            Os.shutdown(socket.fileDescriptor, OsConstants.SHUT_RDWR)
+        } catch (_: ErrnoException) {
+            // The other end may have gone already.
+        }
+        try {
+            socket.close()
+        } catch (_: IOException) {
+        }
     }
 
     /**
@@ -231,36 +249,42 @@ class GameEnvironment(
      * which the Game view draws over the game's own buffers; the game's copies ([clipboardFromGame]).
      * Ends with the socket, leaving the X screen to show and no pointer.
      */
-    private fun watchWindows(socket: ParcelFileDescriptor) {
-        val input = FileInputStream(socket.fileDescriptor)
-        _gameWindow.value = null
-        _pointer.value = null
-        _pointerAt.value = null
+    private fun watchWindows(input: FileInputStream, game: GameInput) {
         Thread({
             try {
                 while (true) {
-                    when (val word = RelayWords.read(input)) {
-                        is RelayWord.Windows -> {
-                            _gameWindow.value = word.window
-                            PresentServer.current.value?.setGameWindow(word.window)
+                    val word = RelayWords.read(input)
+                    synchronized(relayReports) {
+                        if (_input.value !== game) return@Thread
+                        when (word) {
+                            is RelayWord.Windows -> {
+                                _gameWindow.value = word.window
+                                PresentServer.current.value?.setGameWindow(word.window)
+                            }
+                            is RelayWord.Pointer -> _pointer.value = word.image
+                            RelayWord.PointerHidden -> {
+                                _pointer.value = null
+                                _pointerAt.value = null
+                            }
+                            is RelayWord.PointerAt -> _pointerAt.value = word
+                            is RelayWord.ClipboardText -> _clipboardFromGame.tryEmit(word.text)
                         }
-                        is RelayWord.Pointer -> _pointer.value = word.image
-                        RelayWord.PointerHidden -> {
-                            _pointer.value = null
-                            _pointerAt.value = null
-                        }
-                        is RelayWord.PointerAt -> _pointerAt.value = word
-                        is RelayWord.ClipboardText -> _clipboardFromGame.tryEmit(word.text)
                     }
                 }
             } catch (_: IOException) {
-                // The relay and its socket are gone with the game environment.
-                PresentServer.current.value?.setGameWindow(null)
-                _gameWindow.value = null
-                _pointer.value = null
-                _pointerAt.value = null
+                game.closeRelay()
+                synchronized(relayReports) {
+                    if (_input.value === game) clearRelayReports()
+                }
             }
         }, "pd2-windows").apply { isDaemon = true }.start()
+    }
+
+    private fun clearRelayReports() {
+        PresentServer.current.value?.setGameWindow(null)
+        _gameWindow.value = null
+        _pointer.value = null
+        _pointerAt.value = null
     }
 
     /**
@@ -436,14 +460,18 @@ class GameEnvironment(
 
     /** The Game view stops sending, and the game sees its pad disconnected. */
     private fun closeInput() {
-        val input = _input.value
-        _input.value = null
-        input?.gamepad?.close()
+        val input = ownedInput ?: return
+        ownedInput = null
         try {
-            relaySocket?.close()
-        } catch (_: IOException) {
+            input.close()
+        } finally {
+            synchronized(relayReports) {
+                if (_input.value === input) {
+                    _input.value = null
+                    clearRelayReports()
+                }
+            }
         }
-        relaySocket = null
     }
 
     /** Until Xvfb has sized [framebuffer] and written its header, as it sets up its screen. */
@@ -486,6 +514,8 @@ class GameEnvironment(
         private val DEBUG_VALUE = Regex("^[A-Za-z_][A-Za-z0-9_]*=.*$")
         private const val READY_TIMEOUT_MS = 15_000L
 
+        /** The socket's reader can finish after the next environment has published its input. */
+        private val relayReports = Any()
         private val _input = MutableStateFlow<GameInput?>(null)
         /** The running game environment's input, for the Game view; null while it is stopped. */
         val input: StateFlow<GameInput?> = _input.asStateFlow()

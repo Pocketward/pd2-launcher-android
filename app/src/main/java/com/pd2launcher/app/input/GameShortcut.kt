@@ -11,13 +11,8 @@ enum class GameShortcut(val keysyms: List<Int>) {
     PASTE(listOf(Keys.XK_CONTROL_L, 'v'.code)),
     ;
 
-    fun down(): List<RelayEvent> = keysyms.map { RelayEvent.Key(it, true) }
-
     companion object {
         /** About a quick press of a real key: the game reads its keys between frames, so a press of no time can fall between two. */
         const val HOLD_MS = 100L
-
-        /** [keysyms] let go, the last pressed first. */
-        fun up(keysyms: List<Int>): List<RelayEvent> = keysyms.reversed().map { RelayEvent.Key(it, false) }
     }
 }

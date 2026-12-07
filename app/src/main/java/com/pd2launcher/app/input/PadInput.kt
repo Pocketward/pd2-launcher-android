@@ -78,8 +78,10 @@ class PadInput(
         onMode(mouseMode)
     }
 
+    private class KeyPress(val downTime: Long?)
+
     private class PhysicalPad {
-        val held = HashSet<PadButton>()
+        val held = HashMap<PadButton, KeyPress>()
         var axes = PadAxes()
         var chordFormed = false
         var chordHeldMs = 0L
@@ -115,13 +117,22 @@ class PadInput(
      * A controller key; returns false for a key this class does not map (the caller still
      * consumes every key from a gamepad, so none reaches Android's Back).
      */
-    fun onKey(deviceId: Int, keyCode: Int, down: Boolean): Boolean {
+    fun onKey(deviceId: Int, keyCode: Int, down: Boolean, downTime: Long? = null): Boolean {
         val button = PadButton.of(keyCode) ?: return false
         val source = physical[deviceId] ?: if (down) PhysicalPad().also { physical[deviceId] = it } else return true
+        val previous = source.held[button]
+        val previousTime = previous?.downTime
+        if (down) {
+            if (previous == null || (downTime != null && (previousTime == null || downTime > previousTime))) {
+                source.held[button] = KeyPress(downTime)
+            }
+        } else {
+            if (downTime != null && previousTime != null && downTime != previousTime) return true
+            source.held.remove(button)
+        }
         val mode = mouseMode
         val out = ArrayList<RelayEvent>()
-        val was = button in source.held
-        if (down) source.held += button else source.held -= button
+        val was = previous != null
         val chord = controls.chord
         if (button == chord.first || button == chord.second) {
             val other = if (button == chord.first) chord.second else chord.first
@@ -150,6 +161,27 @@ class PadInput(
         // Heard once the switch is done: X and the game's pad already follow the new mode.
         if (mouseMode != mode) onMode(mouseMode)
         return true
+    }
+
+    /** A canceled key resets its device only if the original press is still held. */
+    internal fun cancelKey(deviceId: Int, mappedKeyCode: Int, downTime: Long) {
+        captureKeyRelease(deviceId, mappedKeyCode, downTime)?.invoke(true)
+    }
+
+    /** A release forwarded by an editor can finish only the original physical button press. */
+    internal fun captureKeyRelease(deviceId: Int, mappedKeyCode: Int, downTime: Long): ((canceled: Boolean) -> Boolean)? {
+        val button = PadButton.of(mappedKeyCode) ?: return null
+        val press = physical[deviceId]?.held?.get(button)?.takeIf { it.downTime == downTime } ?: return null
+        return { canceled ->
+            if (physical[deviceId]?.held?.get(button) !== press) {
+                false
+            } else if (canceled) {
+                removeDevice(deviceId)
+                true
+            } else {
+                onKey(deviceId, mappedKeyCode, down = false, downTime = downTime)
+            }
+        }
     }
 
     /**
@@ -297,7 +329,7 @@ class PadInput(
 
     private fun pressed(source: PhysicalPad): Set<PadButton> = buildSet {
         val axes = source.axes
-        addAll(source.held)
+        addAll(source.held.keys)
         if (axes.leftTrigger >= TRIGGER_PRESSED) add(PadButton.L2)
         if (axes.rightTrigger >= TRIGGER_PRESSED) add(PadButton.R2)
         if (axes.hatX <= -HAT_PRESSED) add(PadButton.LEFT)
@@ -357,7 +389,7 @@ class PadInput(
     /** A chord button released on its own: its key or mouse button once. */
     private fun tapAction(action: PadAction, out: MutableList<RelayEvent>) {
         when (action) {
-            is PadAction.Key -> {
+            is PadAction.Key -> if (action.keysym !in keysDown) {
                 out += RelayEvent.Key(action.keysym, true)
                 out += RelayEvent.Key(action.keysym, false)
             }

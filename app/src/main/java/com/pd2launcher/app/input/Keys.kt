@@ -1,5 +1,6 @@
 package com.pd2launcher.app.input
 
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 
 /**
@@ -106,50 +107,78 @@ object Keys {
     /** The X keysym of a hardware keyboard key, or null for a key X has no use for here. */
     fun keysym(keyCode: Int): Int? = table[keyCode]
 
-    /**
-     * A Shift key of Android's keyboard ([KeyEvent.FLAG_SOFT_KEYBOARD] in [flags]), which stays out
-     * of X: the keyboard's text comes with its capitals ([typeText]), and its Shift up in X would let
-     * go of a Shift the player holds (an on-screen button). A hardware keyboard's Shift goes to X.
-     */
-    fun isSoftKeyboardShift(keyCode: Int, flags: Int): Boolean =
-        (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) &&
-            flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0
+    @Suppress("DEPRECATION") // Legacy character payloads are still accepted.
+    internal fun isSoftKeyboardEvent(event: KeyEvent): Boolean =
+        isSoftKeyboardEvent(event.flags, event.deviceId, event.action, event.keyCode) { event.characters }
+
+    @Suppress("DEPRECATION") // Some IMEs still send their string through ACTION_MULTIPLE.
+    internal fun isSoftKeyboardEvent(
+        flags: Int,
+        deviceId: Int,
+        action: Int,
+        keyCode: Int,
+        characters: () -> String? = { null },
+    ): Boolean =
+        flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0 ||
+            (action == KeyEvent.ACTION_MULTIPLE &&
+                (deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD && keyCode == KeyEvent.KEYCODE_UNKNOWN ||
+                    !characters().isNullOrEmpty()))
+
+    internal fun hasCommandModifier(metaState: Int): Boolean =
+        metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK or KeyEvent.META_META_MASK) != 0
+
+    /** Text keys that a legacy IME can send through the virtual keyboard without a soft flag. */
+    internal fun isVirtualImeTextKey(keyCode: Int, unicodeChar: () -> Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_ENTER -> true
+        in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_RIGHT_PAREN -> false
+        else -> keysym(keyCode)?.let { it in 0x20..0x7e }
+            ?: unicodeChar().let { it >= 0x20 && keysymOf(it) != null }
+    }
+
+    internal fun isSoftModifier(keyCode: Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT,
+        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
+        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT,
+        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT,
+        KeyEvent.KEYCODE_SYM, KeyEvent.KEYCODE_FUNCTION, KeyEvent.KEYCODE_CAPS_LOCK,
+        KeyEvent.KEYCODE_NUM_LOCK, KeyEvent.KEYCODE_SCROLL_LOCK -> true
+        else -> false
+    }
+
+    internal fun softCommandModifier(keyCode: Int): Int? = when (keyCode) {
+        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
+        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT,
+        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> keysym(keyCode)
+        else -> null
+    }
+
+    internal fun consumesSoftKeyboardKey(keyCode: Int): Boolean =
+        keyCode == KeyEvent.KEYCODE_UNKNOWN || keyCode in table || isSoftModifier(keyCode)
+
+    /** Soft keys carry their character in the event's Unicode value, including Shift and AltGr. */
+    internal fun softKeysym(keyCode: Int, unicodeChar: () -> Int): Int? = when (keyCode) {
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_TAB,
+        KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_FORWARD_DEL -> keysym(keyCode)
+        else -> keysymOf(unicodeChar()) ?: keysym(keyCode)
+    }
 
     /** The keysym that types [codePoint]: Latin-1 as itself, Return for a line break. */
     fun keysymOf(codePoint: Int): Int? = when {
         codePoint == '\n'.code || codePoint == '\r'.code -> XK_RETURN
         codePoint == '\t'.code -> XK_TAB
         codePoint in 0x20..0x7e || codePoint in 0xa0..0xff -> codePoint
-        codePoint > 0xff && codePoint <= 0x10ffff -> UNICODE_KEYSYM or codePoint
+        codePoint in 0x100..0x10ffff && codePoint !in 0xd800..0xdfff -> UNICODE_KEYSYM or codePoint
         else -> null
     }
 
-    /** Key presses and releases that type [text] (from the IME's `commitText`). */
-    fun typeText(text: CharSequence): List<RelayEvent> {
-        val events = ArrayList<RelayEvent>()
-        val string = text.toString()
+    /** Keysyms to tap for committed text, with CRLF treated as a single line break. */
+    internal fun textKeysyms(text: CharSequence): List<Int> = buildList {
         var i = 0
-        while (i < string.length) {
-            val codePoint = string.codePointAt(i)
+        while (i < text.length) {
+            val codePoint = Character.codePointAt(text, i)
             i += Character.charCount(codePoint)
-            val sym = keysymOf(codePoint) ?: continue
-            events += RelayEvent.Key(sym, true)
-            events += RelayEvent.Key(sym, false)
+            if (codePoint == '\r'.code && i < text.length && text[i] == '\n') i++
+            keysymOf(codePoint)?.let { add(it) }
         }
-        return events
     }
-
-    /**
-     * BackSpace taps for [before] characters and Delete taps for [after] (the IME's
-     * `deleteSurroundingText`), each between 0 and [MAX_DELETE]: the lengths come from the
-     * keyboard app, and a negative one would throw, a huge one fill the memory.
-     */
-    fun deleteText(before: Int, after: Int): List<RelayEvent> =
-        List(before.coerceIn(0, MAX_DELETE)) { tapOf(XK_BACKSPACE) }.flatten() +
-            List(after.coerceIn(0, MAX_DELETE)) { tapOf(XK_DELETE) }.flatten()
-
-    private fun tapOf(sym: Int) = listOf(RelayEvent.Key(sym, true), RelayEvent.Key(sym, false))
-
-    /** The most characters one IME deletion takes out (the chat line is shorter). */
-    const val MAX_DELETE = 64
 }

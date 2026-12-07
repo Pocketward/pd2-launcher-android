@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.os.Build
@@ -25,7 +26,6 @@ import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.WindowManager
-import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
@@ -67,7 +67,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.pd2launcher.app.AppSettings
 import com.pd2launcher.app.AppSettingsStore
@@ -115,6 +115,7 @@ import com.pd2launcher.app.XwdHeader
 import com.pd2launcher.app.input.Controls
 import com.pd2launcher.app.input.ControlsStore
 import com.pd2launcher.app.input.GameClipboard
+import com.pd2launcher.app.input.GameKeyboard
 import com.pd2launcher.app.input.GameShortcut
 import com.pd2launcher.app.input.Keys
 import com.pd2launcher.app.input.CustomButtons
@@ -139,8 +140,6 @@ import com.pd2launcher.app.input.PointerBounds
 import java.io.File
 import kotlin.math.floor
 import kotlin.math.roundToInt
-import java.io.IOException
-import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -167,7 +166,7 @@ enum class GameLayer {
     /**
      * The on-screen controls show dimmed and take no input ([OnScreenControls]): the game is in
      * the background for this overlay ([suspends] with Slower game in the background on,
-     * [tellBackground]); else they play as over the game. The same rule as GameSurface.overlayFocus.
+     * [tellBackground]); else they play as over the game.
      */
     fun padInert(tellBackground: Boolean): Boolean = suspends && tellBackground
 
@@ -268,6 +267,7 @@ fun GameView(
         GameViewLines.layer(layer.logName, to.logName, now - layerSince, why, surface?.lastPadKey())?.let(GameViewLog::line)
         if (to != layer) layerSince = now
         layer = to
+        surface?.setLayer(to)
     }
     // The menu opens on Quick, with no question; a change of tab forgets the question. Both change
     // as the menu opens, not as it leaves.
@@ -294,7 +294,7 @@ fun GameView(
             go(GameLayer.MENU)
         }
     }
-    val controller = controllerConnected(onRemoved = { surface?.releaseController(it) })
+    val controller = controllerConnected(onRemoved = { surface?.releaseDevice(it) })
     val status by SessionService.status.collectAsState()
     // The launcher's own window; a game it started is the game's ([Play.officialLauncherShown]).
     val launcher = previewLauncher || Play.officialLauncherShown(status)
@@ -310,8 +310,10 @@ fun GameView(
     val starting = launcherStarting(framebuffer, header.takeIf { running }, status.launcherSince.takeIf { launcher && !previewLauncher })
     // Android's keyboard as it is, closed by its own controls too: here it opens only for the game.
     val keyboard = WindowInsets.isImeVisible
-    val buttons = remember { CustomButtons { events -> surface?.send(events) } }
-    val virtualPad = remember { VirtualPad { state -> surface?.virtual(state) } }
+    val imeSurface = surface
+    LaunchedEffect(imeSurface, input, keyboard) { imeSurface?.observeIme(input, keyboard) }
+    val previewControls = remember { OnScreenInput(VirtualPad {}, CustomButtons {}) }
+    val onScreenInput = surface?.onScreenInput ?: previewControls
     val live = running || preview != null
     var frameRateInput by remember { mutableStateOf(false) }
     // L1 and R1 step one stop along the strip from the menu and from the Controls screen, wherever
@@ -421,8 +423,10 @@ fun GameView(
                     },
                     // Gone with its X screen: no old pad to switch, and the next one starts in pad mode.
                     onRelease = {
-                        if (surface === it) surface = null
-                        mouseMode = false
+                        if (surface === it) {
+                            surface = null
+                            mouseMode = false
+                        }
                     },
                     update = {
                         it.onMenu = { openMenu("the chord ${SettingsLog.chord(controls.chord)} held ${PadInput.MENU_HOLD_MS} ms") }
@@ -431,14 +435,11 @@ fun GameView(
                         it.onCardKey = cardKey
                         it.controls = controls
                         it.clipboard = clipboard
-                        it.input = input
+                        it.setLayer(layer)
                         it.tellBackground = app.lowFrameRateInBackground
+                        it.input = input
                         it.touchMode = app.touchMode
                         it.pointerArea = pointerArea
-                        it.keepsKeyboard = layer.keepsKeyboard
-                        it.suspended = layer.suspends
-                        it.customButtons = buttons
-                        it.virtualPad = virtualPad
                         it.frameRate = app.frameRate
                     },
                 )
@@ -452,7 +453,12 @@ fun GameView(
             // Under the on-screen controls and the menu, over the game: what they leave of the screen.
             if (layer.tapCloses) TapToClose { go(GameLayer.NONE, "a tap on the game") }
             if (layer.padShown(asking) && controls.onScreenShown(controller, picture, launcher)) {
-                OnScreenControls(layout, controls.onScreenOpacity, virtualPad, buttons, inert = layer.padInert(app.lowFrameRateInBackground))
+                key(onScreenInput) {
+                    OnScreenControls(
+                        layout, controls.onScreenOpacity, onScreenInput.pad, onScreenInput.buttons,
+                        inert = layer.padInert(app.lowFrameRateInBackground),
+                    )
+                }
             }
             // Over the official launcher's window at the top left: its own buttons (minimize, close, and the
             // close of its Options and filters) are at the top right, where Fit to screen can put them.
@@ -772,13 +778,15 @@ private const val PAD_KEY_TAG = "pd2-pad-keys"
 private const val PAD_STATE_TAG = "pd2-pad-state"
 private const val PAD_STATE_LOG_MS = 100L
 
+private class OnScreenInput(val pad: VirtualPad, val buttons: CustomButtons)
+
 /**
  * The X screen and the input into it. While attached it sees every key and controller motion of
  * the window first (it wraps the window's callback, so the activity's own mapping of A and B
  * never applies here), and it is the editor Android's keyboard types into. While [suspended]
  * (an overlay layer shows, [GameLayer.suspends]) it lets go of the controller, touch and the mouse and
  * passes keys on, so the controller drives the native screens; the on-screen controls still
- * reach the game ([virtual], [send]).
+ * reach the game ([onScreenInput]).
  */
 private class GameSurface(
     context: Context,
@@ -797,51 +805,24 @@ private class GameSurface(
         set(value) {
             if (value == field) return
             field = value
-            overlayFocus()
+            if (value && suspended) releaseHeld("an overlay shows")
+            syncGuestFocus("Slower game in the background changed")
         }
 
-    /** The game's window lost the focus for an overlay ([overlayFocus]). */
-    private var overlayAway = false
-
-    /**
-     * An overlay shows ([suspended]) with [tellBackground] on: the game's window loses the focus,
-     * as off the screen; it has it again as the overlay goes or the setting goes off. Off the
-     * screen (no copy) nothing is sent: the window is away there, and the surface's return
-     * ([surfaceChanged]) gives the focus back only with no overlay.
-     */
-    private fun overlayFocus() {
-        // The same rule as GameLayer.padInert (the on-screen controls dimmed and inert meanwhile).
-        val away = suspended && tellBackground
-        if (away == overlayAway) return
-        overlayAway = away
-        if (copy == null) return
-        if (away) releaseHeld()
-        tell(
-            away,
-            when {
-                away -> "an overlay shows, Slower game in the background on"
-                suspended -> "Slower game in the background off"
-                else -> "the overlay closed"
-            },
-        )
+    private fun syncGuestFocus(why: String) {
+        val binding = boundGame ?: return
+        if (!surfaceReady && !tellBackground) return
+        val away = tellBackground && (!surfaceReady || !hasWindowFocus() || suspended)
+        tell(binding, away, why)
     }
 
     /** The relay tells the game that it is [away] or back ([RelayEvent.Focus]), and game-view.log says why ([why]). */
-    private fun tell(away: Boolean, why: String) {
+    private fun tell(binding: BoundGame, away: Boolean, why: String) {
+        if (binding.away == away || !binding.game.isRelayOpen) return
+        binding.away = away
         GameViewLog.line(GameViewLines.told(away, why))
-        send(listOf(RelayEvent.Focus(!away)))
+        send(binding, listOf(RelayEvent.Focus(!away)))
     }
-
-    /**
-     * Android's keyboard stays up while an overlay shows ([GameLayer.keepsKeyboard]: the menu, whose
-     * Keyboard tile shows and hides it); else it closes as the overlay opens, so that has the whole height.
-     */
-    var keepsKeyboard = true
-        set(value) {
-            if (value == field) return
-            field = value
-            if (!value && suspended && keyboard) showKeyboard(false)
-        }
 
     /** As stored ([AppSettings.frameRate]); [pace] limits it to this display. */
     var frameRate = AppSettings().frameRate
@@ -877,8 +858,7 @@ private class GameSurface(
 
     /** The first seconds of each surface, under the game's own request: only a higher rate counts. */
     private val capability = ScreenCapabilityProbe(this, null)
-    private var callback: Window.Callback? = null
-    private var sends = Executors.newSingleThreadExecutor { Thread(it, "pd2-input") }
+    private var callback: GameWindowInput? = null
     private val handler = Handler(Looper.getMainLooper())
 
     /**
@@ -896,8 +876,9 @@ private class GameSurface(
         post { unbufferedRoot?.requestUnbufferedDispatch(unbuffered) }
     }
 
-    /** The token of a tap's click still to come on [handler] ([TouchGestures.later]). */
-    private val pendingClick = Any()
+    /** Tokens for callbacks posted by the current touch gesture handler. */
+    private var touchTimers: Any? = null
+    private val longPress = Any()
     private var pad: PadInput? = null
     private var touch: TouchMouse? = null
 
@@ -910,9 +891,7 @@ private class GameSurface(
         set(value) {
             if (value == field) return
             field = value
-            handler.removeCallbacks(longPress)
-            touch?.cancel()
-            touch = null
+            cancelTouch()
         }
 
     /**
@@ -925,13 +904,19 @@ private class GameSurface(
     private val mouse = Mouse()
     /** A mouse is over the game, not over an overlay ([onResolvePointerIcon]). */
     private var mouseOver = false
-    /** The keyboard keys sent to X as pressed and not yet released (keysyms). */
-    private val keysDown = HashSet<Int>()
     private var lastFrameNanos = 0L
-    /** The controller's clock ([frame]) is posted. */
-    private var clockRunning = false
-    private var keyboard = false
-    private val longPress = Runnable { touch?.longPressDue(SystemClock.uptimeMillis()) }
+    private var frame: Choreographer.FrameCallback? = null
+    private var surfaceReady = false
+    private val editor = GameEditorLifecycle<GameInputConnection>(
+        dismiss = {
+            it.dismiss()
+            releaseEditorKeys()
+        },
+        revoke = {
+            it.revoke()
+            releaseEditorKeys()
+        },
+    )
     private var copy: FrameCopy? = null
     private var copyShape: List<Int>? = null
     /** Debug builds: the pad state last logged ([PAD_STATE_TAG]) and when. */
@@ -956,9 +941,6 @@ private class GameSurface(
     private var stickAt = 0L
     /** The sources that moved the pointer in this Game view: game-view.log has a line for the first move of each. */
     private val moved = HashSet<MoveSource>()
-    /** Detailed logging: each move's time from its input to the relay's socket, 5 s summaries in input.log. */
-    private val moveDelays = MoveDelays()
-
     /** [block] sends the moves of [source], whose input Android timed at [at] (0: unknown). */
     private inline fun <T> movingBy(source: MoveSource, at: Long, block: () -> T): T {
         moving = source
@@ -972,10 +954,13 @@ private class GameSurface(
     }
 
     /** The controller's events into X: a move takes the time of the stick event that it follows ([stickAt]). */
-    private fun padSend(events: List<RelayEvent>) {
+    private fun padSend(binding: BoundGame, events: List<RelayEvent>) {
+        if (boundGame !== binding || !binding.game.isRelayOpen) return
         val at = stickAt
         if (at != 0L && events.any(::isMove)) stickAt = 0L
-        movingBy(MoveSource.CONTROLLER, at) { send(events) }
+        movingBy(MoveSource.CONTROLLER, at) {
+            send(binding, binding.game.keyboard.route(GameKeyboard.Source.PAD, events))
+        }
     }
 
     /** The controller's last key and how long ago it came ([PadKeyLines.last]), for game-view.log. */
@@ -1014,11 +999,8 @@ private class GameSurface(
     /** The card's keys ([RouteCard]) ahead of the game; true: the key was theirs. */
     var onCardKey: (KeyEvent) -> Boolean = { false }
 
-    /** The on-screen controls' custom buttons, let go when the view leaves its window. */
-    var customButtons: CustomButtons? = null
-
-    /** The on-screen virtual controller, let go with what is held ([releaseHeld]). */
-    var virtualPad: VirtualPad? = null
+    var onScreenInput by mutableStateOf<OnScreenInput?>(null)
+        private set
 
     var controls: Controls = Controls()
         set(value) {
@@ -1032,73 +1014,105 @@ private class GameSurface(
     var input: GameInput? = null
         set(value) {
             if (value === field) return
+            unbindInput("the game input changed")
             field = value
-            // Copied before the game's input was there: the game gets it now.
-            offerClipboard()
-            pad = value?.let { game ->
-                PadInput(
-                    pad = { state ->
-                        game.gamepad.write(state)
-                        if (BuildConfig.DEBUG) logPadState(state)
-                        if (LogPolicy.on(LogArea.INPUT)) padStates.next(state, SystemClock.uptimeMillis())?.let(GameViewLog::input)
-                    },
-                    relay = ::padSend, onMenu = { onMenu() }, controls = controls,
-                    pointerScale = screen.width / GameResolution.OWN_SIZE.first.toFloat(),
-                    onMode = ::modeChanged,
-                )
-            }
-            // A new pad starts in pad mode.
-            if (value != null) GameViewLog.line(GameViewLines.mode(false, null, "the game's controller is new"))
-            onMouseMode(pad?.mouseMode ?: false)
-            // New gestures for the new relay.
-            touch = null
-            // An overlay that took the focus before the relay came ([overlayFocus]): the relay hears it now.
-            if (value != null && overlayAway && copy != null) tell(true, "the relay started while an overlay shows")
+            bindInput()
         }
 
-    var suspended = false
-        set(value) {
-            if (value == field) return
-            field = value
-            if (value) {
-                pad?.releaseAll()
-                releaseScripted("an overlay opened")
-                // Keys go to the native screens from now on, their releases too: X lets go now.
-                releaseKeys()
-                handler.removeCallbacks(longPress)
-                touch?.cancel()
-                send(mouse.release())
-                // Android's keyboard types into the game: it closes too, unless the overlay keeps it.
-                if (keyboard && !keepsKeyboard) showKeyboard(false)
-            } else if (keyboard && keyboardShown()) {
-                // Back from the menu with the keyboard up: it types into the game again.
-                requestFocus()
-                context.getSystemService(InputMethodManager::class.java).restartInput(this)
-            }
-            // After the releases above, which the game's window takes while it has the focus.
-            overlayFocus()
-            // A Quick tile's shortcut: after the focus is back, which its keys need.
-            if (!value) shortcutAfterOverlay?.let {
-                shortcutAfterOverlay = null
-                pressNow(it)
-            }
-        }
-
-    /** A Quick tile's shortcut, pressed as the overlay closes ([press]). */
-    private var shortcutAfterOverlay: GameShortcut? = null
-
-    /** [shortcut] in the game: at once, or while an overlay shows, as it closes. */
-    fun press(shortcut: GameShortcut) {
-        if (suspended) shortcutAfterOverlay = shortcut else pressNow(shortcut)
+    private class BoundGame(val game: GameInput) {
+        var away: Boolean? = null
+        var releasingControls = false
+        /** Move summaries belong to this relay's writer. */
+        val moveDelays = MoveDelays()
     }
 
-    private fun pressNow(shortcut: GameShortcut) {
-        send(shortcut.down())
-        keysDown += shortcut.keysyms
+    private var boundGame: BoundGame? = null
+    private val acceptsGameInput: Boolean
+        get() = surfaceReady && hasWindowFocus() && boundGame?.game?.isOpen == true
+    private val acceptsRelayInput: Boolean
+        get() = acceptsGameInput && boundGame?.game?.isRelayOpen == true
+
+    private fun acceptsOnScreenInput(binding: BoundGame): Boolean =
+        boundGame === binding && (binding.releasingControls ||
+            (acceptsGameInput && layer.padShown() && !layer.padInert(tellBackground)))
+
+    private fun bindInput() {
+        val game = input?.takeIf { isAttachedToWindow && it.isOpen } ?: return
+        val binding = BoundGame(game)
+        game.claimView(binding) {
+            if (boundGame === binding) unbindInput("another game view took over")
+        }
+        boundGame = binding
+        pad = PadInput(
+            pad = { state ->
+                if (boundGame === binding && game.isOpen) {
+                    game.writePad(state)
+                    if (BuildConfig.DEBUG) logPadState(state)
+                    if (LogPolicy.on(LogArea.INPUT)) padStates.next(state, SystemClock.uptimeMillis())?.let(GameViewLog::input)
+                }
+            },
+            relay = { padSend(binding, it) },
+            onMenu = { if (boundGame === binding && acceptsGameInput) onMenu() },
+            controls = controls,
+            pointerScale = screen.width / GameResolution.OWN_SIZE.first.toFloat(),
+            onMode = { if (boundGame === binding) modeChanged(it) },
+        )
+        onScreenInput = OnScreenInput(
+            VirtualPad { state -> if (acceptsOnScreenInput(binding)) pad?.onVirtual(state) },
+            CustomButtons { events ->
+                if (acceptsOnScreenInput(binding) && game.isRelayOpen) {
+                    send(binding, game.keyboard.route(GameKeyboard.Source.CUSTOM, events))
+                }
+            },
+        )
+        GameViewLog.line(GameViewLines.mode(false, null, "the game's controller is new"))
+        onMouseMode(false)
+        offerClipboard()
+        syncGuestFocus("the relay started")
+    }
+
+    private fun unbindInput(why: String) {
+        val binding = boundGame ?: return
+        cancelEditor(hide = true)
+        releaseHeld(why)
+        if (tellBackground) tell(binding, away = true, why)
+        binding.game.afterWrites { binding.moveDelays.flush().forEach(GameViewLog::input) }
+        binding.game.releaseView(binding)
+        boundGame = null
+        pad = null
+        onScreenInput = null
+    }
+
+    private var layer = GameLayer.NONE
+    private val suspended: Boolean get() = layer.suspends
+
+    fun setLayer(next: GameLayer) {
+        if (next == layer) return
+        val wasSuspended = suspended
+        val hide = editor.requested && !next.keepsKeyboard
+        layer = next
+        editor.setLayer(next)
+        if (hide) hideIme()
+        if (next.suspends) {
+            if (next.padInert(tellBackground) || !next.padShown()) {
+                releaseHeld("an overlay opened")
+            } else if (!wasSuspended) {
+                releaseGameInput("an overlay opened")
+            }
+        }
+        syncGuestFocus(if (next.suspends) "an overlay shows" else "the overlay closed")
+        if (!next.suspends && editor.requested) focusEditor()
+    }
+
+    /** The Quick tile closes the overlay before pressing its chord. */
+    fun press(shortcut: GameShortcut) {
+        val binding = boundGame ?: return
+        if (suspended || !acceptsRelayInput) return
+        val keyboard = binding.game.keyboard
+        val chord = keyboard.pressChord(shortcut.keysyms)
+        send(binding, chord.down)
         handler.postDelayed({
-            // Only what is still held: an overlay or the focus's loss lets go of all keys first (releaseKeys).
-            val held = shortcut.keysyms.filter(keysDown::remove)
-            send(GameShortcut.up(held))
+            if (boundGame === binding) send(binding, keyboard.releaseChord(chord))
         }, GameShortcut.HOLD_MS)
     }
 
@@ -1115,9 +1129,11 @@ private class GameSurface(
         }
     }
 
-    /** A device went: what the controller held is let go (Android sends no release for it). */
-    fun releaseController(deviceId: Int) {
+    /** A device went: Android sends no release for what its controller or keyboard held. */
+    fun releaseDevice(deviceId: Int) {
         pad?.removeDevice(deviceId)
+        val binding = boundGame?.takeIf { it.game.isOpen } ?: return
+        send(binding, binding.game.keyboard.releaseDevice(deviceId))
     }
 
     /**
@@ -1131,7 +1147,7 @@ private class GameSurface(
         override fun scripted(buttons: Set<PadButton>, axes: PadAxes): String? {
             val p = pad ?: return "the game's controller is not ready"
             if (suspended) return "an overlay shows over the game (the menu or Controls)"
-            if (!hasWindowFocus()) return "the game's window does not have the focus"
+            if (!acceptsGameInput) return "the game's view does not have input focus"
             p.onScripted(buttons, axes)
             clock()
             return null
@@ -1157,13 +1173,6 @@ private class GameSurface(
         ScriptedPad.onReleased?.invoke(why)
     }
 
-    /** Lets go of the keyboard keys X holds down from here. */
-    private fun releaseKeys() {
-        if (keysDown.isEmpty()) return
-        send(keysDown.map { RelayEvent.Key(it, false) })
-        keysDown.clear()
-    }
-
     /**
      * Android's clipboard text to the game when it is new ([GameClipboard.toGame]): each time the
      * window gets the focus back (a copy in another app), as the view opens and as the game's input
@@ -1171,42 +1180,29 @@ private class GameSurface(
      * has the focus. game-view.log has its length, never the text.
      */
     private fun offerClipboard() {
-        if (input == null || !hasWindowFocus()) return
+        if (boundGame?.game?.isRelayOpen != true || !hasWindowFocus()) return
         val event = clipboard?.toGame() ?: return
         send(listOf(event))
         GameViewLog.line(GameViewLines.clipboard(toGame = true, event.length))
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        if (!hasWindowFocus) {
+            cancelEditor(hide = false)
+            releaseHeld("the window lost the focus")
+        }
         super.onWindowFocusChanged(hasWindowFocus)
         GameViewLog.line(GameViewLines.focus(hasWindowFocus, display?.displayId, GameViewLog.topResumed))
         if (hasWindowFocus) offerClipboard()
-        // The game runs on in the background: nothing stays held there (a running character).
-        if (!hasWindowFocus) {
-            pad?.releaseAll()
-            releaseScripted("the window lost the focus")
-            releaseKeys()
-            send(mouse.release())
-        }
+        syncGuestFocus(if (hasWindowFocus) "the window has the focus" else "the window lost the focus")
     }
 
-    private val frame = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            // Choreographer may run a callback it took before the view left or hid its window: no new loop.
-            if (windowVisibility != VISIBLE) {
-                clockRunning = false
-                return
-            }
-            val p = pad
-            if (lastFrameNanos != 0L) p?.tick((frameTimeNanos - lastFrameNanos) / 1_000_000)
-            lastFrameNanos = frameTimeNanos
-            if (p?.ticking == true) {
-                Choreographer.getInstance().postFrameCallback(this)
-            } else {
-                clockRunning = false
-                lastFrameNanos = 0L
-            }
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        if (!gainFocus && !suspended) {
+            cancelEditor(hide = false)
+            releaseGameInput("input focus moved away from the game")
         }
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
     }
 
     /**
@@ -1216,10 +1212,26 @@ private class GameSurface(
      * moment.
      */
     private fun clock() {
-        if (clockRunning || windowVisibility != VISIBLE || pad?.ticking != true) return
-        clockRunning = true
+        val source = pad?.takeIf { it.ticking } ?: return
+        if (frame != null || windowVisibility != VISIBLE || !acceptsGameInput || suspended) return
         lastFrameNanos = System.nanoTime()
-        Choreographer.getInstance().postFrameCallback(frame)
+        val callback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (frame !== this) return
+                source.tick((frameTimeNanos - lastFrameNanos) / 1_000_000)
+                // A tick can open the menu and stop the clock.
+                if (frame !== this) return
+                lastFrameNanos = frameTimeNanos
+                if (source.ticking) Choreographer.getInstance().postFrameCallback(this) else stopClock()
+            }
+        }
+        frame = callback
+        Choreographer.getInstance().postFrameCallback(callback)
+    }
+
+    private fun stopClock() {
+        frame?.let { Choreographer.getInstance().removeFrameCallback(it) }
+        frame = null
     }
 
     init {
@@ -1256,8 +1268,11 @@ private class GameSurface(
                 capability.start()
                 // Back on the screen: the game's window has the focus again, also after the
                 // setting was turned off meanwhile (x-input-relay does nothing when it did not take
-                // the focus away); not while an overlay shows that keeps it away ([overlayFocus]).
-                if (returning) tell(overlayAway, if (overlayAway) "the surface is back, an overlay shows" else "the surface is back")
+                // the focus away); an overlay can keep the game's window in the background.
+                if (returning) {
+                    surfaceReady = true
+                    syncGuestFocus("the surface is back")
+                }
                 // The game's own buffers, when it presents them here, on a layer above the copy's.
                 // On a return first: a frame the game drew while away shows at once, so the copy,
                 // which rests under the layer, never posts the X screen's older picture. On a new
@@ -1301,34 +1316,47 @@ private class GameSurface(
         if (detailed) line?.let(GameViewLog::input)
     }
 
+    private inner class GameWindowInput(val base: Window.Callback) : Window.Callback by base {
+        var installed = true
+        private val imeInput = GameWindowImeInput()
+
+        // A controller's layout applies to the game, the overlay and the app's screens.
+        override fun dispatchKeyEvent(raw: KeyEvent): Boolean {
+            if (!installed) return base.dispatchKeyEvent(raw)
+            if (Keys.isSoftKeyboardEvent(raw)) {
+                val active = editor.current?.takeIf { onCheckIsTextEditor() }
+                return imeInput.dispatch(
+                    raw.deviceId, raw.keyCode, raw.action, raw.downTime, raw.repeatCount, raw.isCanceled,
+                    active?.windowInputOwner,
+                ) {
+                    active?.dispatchSoftKeyEvent(raw) == true
+                } || base.dispatchKeyEvent(raw)
+            }
+            if (boundGame == null) return base.dispatchKeyEvent(raw)
+            val event = PadLayouts.keyEvent(raw)
+            padKey(raw, event)
+            if (BuildConfig.DEBUG &&
+                (raw.isFromSource(InputDevice.SOURCE_GAMEPAD) || raw.isFromSource(InputDevice.SOURCE_JOYSTICK))
+            ) {
+                Log.d(
+                    PAD_KEY_TAG,
+                    "device ${raw.deviceId} source 0x${Integer.toHexString(raw.source)} action ${raw.action} " +
+                        "scan ${raw.scanCode} key ${raw.keyCode} -> ${event.keyCode} game ${PadLayouts.gameKeyCode(event)} " +
+                        "(${raw.device?.let { PadLayouts.entry(it).pick.layout }})",
+                )
+            }
+            return onCardKey(event) || onGameKey(event) || (suspended && onOverlayKey(event)) || base.dispatchKeyEvent(event)
+        }
+
+        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+            (installed && onGameMotion(event)) || base.dispatchGenericMotionEvent(event)
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         val window = window ?: return
-        val base = window.callback
-        val wrapper = object : Window.Callback by base {
-            // A controller's keys as its layout reads them ([PadLayouts]), for the game, the
-            // overlay and the screens alike.
-            override fun dispatchKeyEvent(raw: KeyEvent): Boolean {
-                val event = PadLayouts.keyEvent(raw)
-                padKey(raw, event)
-                if (BuildConfig.DEBUG &&
-                    (raw.isFromSource(InputDevice.SOURCE_GAMEPAD) || raw.isFromSource(InputDevice.SOURCE_JOYSTICK))
-                ) {
-                    Log.d(
-                        PAD_KEY_TAG,
-                        "device ${raw.deviceId} source 0x${Integer.toHexString(raw.source)} action ${raw.action} " +
-                            "scan ${raw.scanCode} key ${raw.keyCode} -> ${event.keyCode} game ${PadLayouts.gameKeyCode(event)} " +
-                            "(${raw.device?.let { PadLayouts.entry(it).pick.layout }})",
-                    )
-                }
-                return onCardKey(event) || onGameKey(event) || (suspended && onOverlayKey(event)) || base.dispatchKeyEvent(event)
-            }
-            override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
-                onGameMotion(event) || base.dispatchGenericMotionEvent(event)
-        }
-        window.callback = wrapper
-        callback = base
-        if (sends.isShutdown) sends = Executors.newSingleThreadExecutor { Thread(it, "pd2-input") }
+        callback = GameWindowInput(window.callback).also { window.callback = it }
+        bindInput()
         // The display it opens on and every display there is now, in game-view.log.
         display?.let { shown ->
             val all = context.getSystemService(DisplayManager::class.java)?.displays.orEmpty().map(DisplayFacts::of)
@@ -1351,119 +1379,161 @@ private class GameSurface(
     // when the window loses focus).
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
-        Choreographer.getInstance().removeFrameCallback(frame)
-        clockRunning = false
-        lastFrameNanos = 0L
+        stopClock()
         if (visibility == VISIBLE) clock()
     }
 
-    /**
-     * The game is no longer on the screen: what is held goes up first, while the game's window
-     * still has the focus that its keys need, then the window loses the focus ([tellBackground]).
-     */
     private fun leaveScreen() {
-        if (copy == null || !tellBackground) return
-        releaseHeld()
-        tell(true, "the game left the screen")
+        surfaceReady = false
+        cancelEditor(hide = true)
+        releaseHeld("the game left the screen")
+        syncGuestFocus("the game left the screen")
     }
 
-    /**
-     * What is held goes up (the mouse, the controller, keys, the on-screen custom buttons and
-     * virtual controller), before the game's window loses the focus that its keys need.
-     */
-    private fun releaseHeld() {
+    private fun cancelTouch() {
+        handler.removeCallbacksAndMessages(longPress)
+        touch?.cancel()
+        touch = null
+        touchTimers = null
+    }
+
+    /** Release direct input, leaving the on-screen controls playable beside the menu. */
+    private fun releaseGameInput(why: String) {
+        stopClock()
+        stickAt = 0
+        cancelTouch()
         send(mouse.release())
         pad?.releaseAll()
-        releaseScripted("the game left the screen")
-        releaseKeys()
-        customButtons?.releaseAll()
-        virtualPad?.releaseAll()
+        boundGame?.let {
+            releaseScripted(why)
+            send(it, it.game.keyboard.releaseKeyboard())
+        }
+    }
+
+    /** Release all input before the game's window loses the focus its keys need. */
+    private fun releaseHeld(why: String) {
+        releaseGameInput(why)
+        val binding = boundGame ?: return
+        binding.releasingControls = true
+        try {
+            onScreenInput?.buttons?.releaseAll()
+            onScreenInput?.pad?.releaseAll()
+        } finally {
+            binding.releasingControls = false
+        }
+        send(binding, binding.game.keyboard.releaseAll())
     }
 
     override fun onDetachedFromWindow() {
         if (scriptedTarget != null && ScriptedPad.target === scriptedTarget) ScriptedPad.target = null
-        releaseScripted("the Game view closed")
-        Choreographer.getInstance().removeFrameCallback(frame)
-        clockRunning = false
-        callback?.let { window?.callback = it }
+        unbindInput("the Game view closed")
+        callback?.let { installed ->
+            installed.installed = false
+            val target = window
+            if (target != null && target.callback === installed) {
+                var base = installed.base
+                while (base is GameWindowInput && !base.installed) base = base.base
+                target.callback = base
+                // The app's other screens get Android's buffered dispatch again.
+                unbufferedRoot?.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE)
+            }
+        }
         callback = null
-        // The app's other screens get Android's buffered dispatch again.
         viewTreeObserver.removeOnGlobalFocusChangeListener(focusMoved)
-        unbufferedRoot?.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE)
         unbufferedRoot = null
         handler.removeCallbacksAndMessages(null)
-        touch?.cancel()
-        send(mouse.release())
-        pad?.releaseAll()
-        releaseKeys()
-        // The on-screen custom buttons' keys go through [sends] too: released while it still takes them.
-        customButtons?.releaseAll()
-        // Before the sends stop: the surface goes after this.
-        leaveScreen()
-        // The input delays of the window that goes on (Detailed logging), after the last move's write.
-        sends.execute { moveDelays.flush().forEach(GameViewLog::input) }
-        sends.shutdown()
+        surfaceReady = false
         super.onDetachedFromWindow()
     }
 
     /** Android's keyboard opens for the game ([on]), or closes and the view is no editor again. */
     fun showKeyboard(on: Boolean) {
-        val manager = context.getSystemService(InputMethodManager::class.java)
-        keyboard = on
         if (on) {
-            requestFocus()
-            manager.restartInput(this)
-            manager.showSoftInput(this, 0)
+            if (!acceptsRelayInput || suspended) return
+            editor.requestOpen()
+            focusEditor()
         } else {
-            manager.hideSoftInputFromWindow(windowToken, 0)
-            manager.restartInput(this)
+            editor.finish()
+            hideIme()
+            restartEditor()
         }
     }
 
-    private fun keyboardShown() = ViewCompat.getRootWindowInsets(this)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+    private fun focusEditor() {
+        if (!editor.permitsEditor || !acceptsRelayInput || !requestFocus()) return
+        restartEditor()
+        if (editor.opening) window?.let { WindowCompat.getInsetsController(it, this).show(WindowInsetsCompat.Type.ime()) }
+    }
+
+    fun observeIme(game: GameInput?, visible: Boolean) {
+        if (boundGame?.game === game && editor.observeIme(visible)) restartEditor()
+    }
+
+    private fun restartEditor() {
+        if (isFocused && hasWindowFocus()) context.getSystemService(InputMethodManager::class.java).restartInput(this)
+    }
+
+    private fun cancelEditor(hide: Boolean) {
+        val requested = editor.requested
+        editor.cancel()
+        if (requested && hide) hideIme()
+        if (requested) restartEditor()
+    }
+
+    private fun hideIme() {
+        if (hasWindowFocus() && !nativeEditorFocused()) {
+            window?.let { WindowCompat.getInsetsController(it, this).hide(WindowInsetsCompat.Type.ime()) }
+        }
+    }
+
+    private fun nativeEditorFocused(): Boolean =
+        window?.decorView?.findFocus()?.let { it !== this && it.onCheckIsTextEditor() } == true
+
+    private fun controllerKeyCode(event: KeyEvent): Int? {
+        val controller = KeyEvent.isGamepadButton(event.keyCode) || event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
+            event.isFromSource(InputDevice.SOURCE_JOYSTICK)
+        // A Microsoft pad's Back is its Select here, for the game only.
+        return if (controller) PadLayouts.gameKeyCode(event) else null
+    }
 
     /** Controller keys go to the pad (always consumed), keyboard keys to X as keysyms. */
     private fun onGameKey(event: KeyEvent): Boolean {
-        if (suspended) return false
-        // Android's keyboard closed by its own Back: no editor again, or it reopens on every key.
-        if (keyboard && !keyboardShown()) {
-            keyboard = false
-            context.getSystemService(InputMethodManager::class.java).restartInput(this)
-        }
+        if (suspended || !acceptsGameInput || nativeEditorFocused()) return false
         val code = event.keyCode
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
             return false
         }
         val down = event.action == KeyEvent.ACTION_DOWN
-        if (KeyEvent.isGamepadButton(code) || event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
-            event.isFromSource(InputDevice.SOURCE_JOYSTICK)
-        ) {
-            // A cancelled key (focus lost, the device reset) was not let go by the player: it
-            // must neither act as a release (a cancelled Select + Start would switch mouse
-            // mode) nor leave anything held.
+        val controllerCode = controllerKeyCode(event)
+        if (controllerCode != null) {
+            // A current cancellation clears the device and skips chord completion.
             if (event.isCanceled) {
-                pad?.removeDevice(event.deviceId)
+                pad?.cancelKey(event.deviceId, controllerCode, event.downTime)
                 return true
             }
-            if (event.repeatCount == 0) {
-                // A Microsoft pad's Back is its Select here, for the game only (PadLayouts.gameKeyCode).
-                pad?.onKey(event.deviceId, PadLayouts.gameKeyCode(event), down)
+            if (event.repeatCount == 0 && (down || event.action == KeyEvent.ACTION_UP)) {
+                pad?.onKey(event.deviceId, controllerCode, down, event.downTime)
                 clock()
             }
             return true
         }
-        if (Keys.isSoftKeyboardShift(code, event.flags)) return true
         val sym = Keys.keysym(code) ?: return false
-        if (event.repeatCount == 0) {
-            if (down) keysDown += sym else keysDown -= sym
-            send(listOf(RelayEvent.Key(sym, down)))
+        val binding = boundGame ?: return false
+        if (!binding.game.isRelayOpen) return true
+        val keyboard = binding.game.keyboard
+        val events = when (event.action) {
+            KeyEvent.ACTION_DOWN -> if (event.isCanceled) emptyList() else
+                keyboard.physicalDown(event.deviceId, code, event.downTime, sym, event.repeatCount)
+            KeyEvent.ACTION_UP -> keyboard.physicalUp(event.deviceId, code, event.downTime)
+            else -> emptyList()
         }
+        send(binding, events)
         return true
     }
 
     /** A controller's sticks, triggers and hat. */
     private fun onGameMotion(event: MotionEvent): Boolean {
-        if (suspended || !event.isFromSource(InputDevice.SOURCE_JOYSTICK)) return false
+        if (suspended || !acceptsGameInput || !event.isFromSource(InputDevice.SOURCE_JOYSTICK)) return false
         if (event.action == MotionEvent.ACTION_CANCEL) {
             // Android ends the motion (focus lost, the device reset or removed): the sticks,
             // triggers and hat rest, or the game would keep the last values. The device's buttons
@@ -1500,18 +1570,9 @@ private class GameSurface(
     private fun onTouch(event: MotionEvent): Boolean {
         // Compose's own cancel (another device's press, a device gone) has no source: the mouse lets go too.
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) send(mouse.release())
-        if (suspended) return true
-        // A finger may wander this far, in X screen pixels, and still tap.
-        val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat() * screen.width / width.coerceAtLeast(1)
-        val gestures = touch ?: input?.let {
-            val later: (Long, () -> Unit) -> Unit = { delayMs, click -> handler.postDelayed({ click() }, pendingClick, delayMs) }
-            val dropLater = { handler.removeCallbacksAndMessages(pendingClick) }
-            when (touchMode) {
-                TouchMode.DIRECT -> TouchGestures(slop, ::send, later, dropLater)
-                // Pointer speed, as the player changes it.
-                TouchMode.TRACKPAD -> TrackpadGestures(slop, { controls.pointerSpeed }, ::send, later, dropLater)
-            }
-        }?.also { touch = it } ?: return true
+        if (suspended || !acceptsGameInput) return true
+        val binding = boundGame ?: return true
+        val gestures = touch ?: touchGestures(binding).also { touch = it }
         val time = event.eventTime
         if (event.actionMasked != MotionEvent.ACTION_DOWN && event.actionMasked != MotionEvent.ACTION_CANCEL) {
             for (sample in 0 until event.historySize) {
@@ -1528,29 +1589,51 @@ private class GameSurface(
         }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                handler.removeCallbacks(longPress)
+                handler.removeCallbacksAndMessages(longPress)
                 gestures.down(event.getPointerId(0), touchX(event.x), touchY(event.y), time)
                 // Trackpad has no long press.
-                if (touchMode == TouchMode.DIRECT) handler.postDelayed(longPress, TouchGestures.LONG_PRESS_MS)
+                if (touchMode == TouchMode.DIRECT) {
+                    handler.postDelayed({
+                        if (touch === gestures) gestures.longPressDue(SystemClock.uptimeMillis())
+                    }, longPress, TouchGestures.LONG_PRESS_MS)
+                }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val index = event.actionIndex
                 gestures.secondDown(event.getPointerId(index), touchX(event.getX(index)), touchY(event.getY(index)), time)
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                handler.removeCallbacks(longPress)
+                handler.removeCallbacksAndMessages(longPress)
                 gestures.pointerUp(event.getPointerId(event.actionIndex), time)
             }
             MotionEvent.ACTION_UP -> {
-                handler.removeCallbacks(longPress)
+                handler.removeCallbacksAndMessages(longPress)
                 gestures.up(time)
             }
             MotionEvent.ACTION_CANCEL -> {
-                handler.removeCallbacks(longPress)
+                handler.removeCallbacksAndMessages(longPress)
                 gestures.cancel()
             }
         }
         return true
+    }
+
+    private fun touchGestures(binding: BoundGame): TouchMouse {
+        // A finger may wander this far, in X screen pixels, and still tap.
+        val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat() * screen.width / width.coerceAtLeast(1)
+        val token = Any()
+        touchTimers = token
+        val emit: (List<RelayEvent>) -> Unit = { events ->
+            if (touchTimers === token) send(binding, events)
+        }
+        val later: (Long, () -> Unit) -> Unit = { delayMs, click ->
+            handler.postDelayed({ if (touchTimers === token) click() }, token, delayMs)
+        }
+        val dropLater = { handler.removeCallbacksAndMessages(token) }
+        return when (touchMode) {
+            TouchMode.DIRECT -> TouchGestures(slop, emit, later, dropLater)
+            TouchMode.TRACKPAD -> TrackpadGestures(slop, { controls.pointerSpeed }, emit, later, dropLater)
+        }
     }
 
     /** A mouse's moves with no button held and its wheel. */
@@ -1569,7 +1652,7 @@ private class GameSurface(
 
     private fun mouseEvent(event: MotionEvent): Boolean {
         mouseOver = event.actionMasked != MotionEvent.ACTION_HOVER_EXIT
-        if (suspended) return true
+        if (suspended || !acceptsGameInput) return true
         send(
             when (event.actionMasked) {
                 MotionEvent.ACTION_CANCEL -> mouse.release()
@@ -1593,38 +1676,51 @@ private class GameSurface(
         }
 
     // Only while the player asked for Android's keyboard; a tap on the game never opens it.
-    override fun onCheckIsTextEditor(): Boolean = keyboard
+    override fun onCheckIsTextEditor(): Boolean = editor.permitsEditor && isFocused && acceptsRelayInput
 
     /** Android's keyboard: committed text is typed into X, deletions are BackSpace and Delete. */
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
-        // No editor otherwise: with one, Android's keyboard pops up for every hardware key.
-        if (!keyboard) return null
+        if (!onCheckIsTextEditor()) return null
+        val binding = boundGame ?: return null
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
-        return object : BaseInputConnection(this, false) {
-            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
-                send(Keys.typeText(text))
-                return true
-            }
+        lateinit var connection: GameInputConnection
+        fun ownsConnection() = editor.current === connection && boundGame === binding && binding.game.isRelayOpen
+        fun canEdit() = ownsConnection() && onCheckIsTextEditor()
+        val keyboard = binding.game.keyboard
+        connection = GameInputConnection(
+            tapKeys = { keys -> if (canEdit()) send(binding, keyboard.tap(keys)) },
+            forwardHardwareEvent = { event -> canEdit() && onGameKey(event) },
+            captureForwardedRelease = { event -> captureHardwareRelease(binding, event) },
+            setModifier = { sym, down ->
+                if (ownsConnection() && (!down || canEdit())) {
+                    send(binding, keyboard.route(GameKeyboard.Source.EDITOR, listOf(RelayEvent.Key(sym, down))))
+                }
+            },
+        )
+        editor.replace(connection)
+        return connection
+    }
 
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                send(Keys.deleteText(beforeLength, afterLength))
-                return true
+    private fun captureHardwareRelease(binding: BoundGame, event: KeyEvent): ((Boolean) -> Unit)? {
+        val controllerCode = controllerKeyCode(event)
+        if (controllerCode != null) {
+            val controller = pad ?: return null
+            val release = controller.captureKeyRelease(event.deviceId, controllerCode, event.downTime) ?: return null
+            return { canceled ->
+                if (boundGame === binding && binding.game.isOpen && pad === controller && release(canceled)) clock()
             }
-
-            override fun performEditorAction(editorAction: Int): Boolean {
-                send(tap(Keys.XK_RETURN))
-                return true
-            }
+        }
+        val release = binding.game.keyboard.capturePhysicalRelease(event.deviceId, event.keyCode, event.downTime) ?: return null
+        return {
+            if (boundGame === binding && binding.game.isRelayOpen) send(binding, release())
         }
     }
 
-    private fun tap(sym: Int) = listOf(RelayEvent.Key(sym, true), RelayEvent.Key(sym, false))
-
-    /** The on-screen virtual controller, merged into the game's pad. */
-    fun virtual(state: PadState) {
-        pad?.onVirtual(state)
+    private fun releaseEditorKeys() {
+        val binding = boundGame ?: return
+        send(binding, binding.game.keyboard.releaseSource(GameKeyboard.Source.EDITOR))
     }
 
     /**
@@ -1632,30 +1728,26 @@ private class GameSurface(
      * relay does not have it yet, so that it keeps the pointer's moves by a distance (Trackpad, mouse
      * mode) inside it ([PointerBounds]).
      */
-    fun send(events: List<RelayEvent>) {
-        val game = input ?: return
-        if (events.isEmpty() || sends.isShutdown) return
-        val bounded = game.pointer.withArea(events, pointerArea)
-        val relay = game.relay
+    private fun send(events: List<RelayEvent>) {
+        boundGame?.let { send(it, events) }
+    }
+
+    private fun send(binding: BoundGame, events: List<RelayEvent>) {
+        if (boundGame !== binding || events.isEmpty() || !binding.game.isRelayOpen) return
         // A move of the pointer: the first of its source has a line in game-view.log, and with
         // Detailed logging its time from the input to the socket goes into input.log's summaries,
         // and the time of its write into the direct present's pointer split (the service log).
         val source = moving?.takeIf { events.any(::isMove) }
         if (source != null && moved.add(source)) GameViewLog.line(GameViewLines.firstMove(source))
-        val detailed = source != null && LogPolicy.on(LogArea.POINTER_SPLIT)
-        val at = movingAt.takeIf { detailed && it != 0L }
-        sends.execute {
-            try {
-                relay.send(bounded)
-                if (source != null && detailed) {
-                    val now = System.nanoTime()
-                    PresentServer.pointerMoved(now)
-                    if (at != null) moveDelays.add(source, now - at, now).forEach(GameViewLog::input)
-                }
-            } catch (_: IOException) {
-                // The relay is gone with the game environment.
+        val at = movingAt
+        val written: (() -> Unit)? = if (source != null && LogPolicy.on(LogArea.POINTER_SPLIT)) {
+            {
+                val now = System.nanoTime()
+                PresentServer.pointerMoved(now)
+                if (at != 0L) binding.moveDelays.add(source, now - at, now).forEach(GameViewLog::input)
             }
-        }
+        } else null
+        binding.game.send(events, pointerArea, written)
     }
 
     private fun screenX(x: Float) = (x * screen.width / width.coerceAtLeast(1)).toInt().coerceIn(0, screen.width - 1)

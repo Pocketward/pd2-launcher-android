@@ -239,7 +239,7 @@ static void key(KeySym sym, int down) {
         XSync(display, False);
         code = spare;
     } else {
-        fprintf(stderr, "x-input-relay: keysym 0x%lx is on no key and no keycode is spare\n", sym);
+        fputs("x-input-relay: cannot map key: no keycode is spare\n", stderr);
         return;
     }
     KeyCode borrowed_shift = 0;

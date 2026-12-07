@@ -123,8 +123,12 @@ class GamepadWriter(private val buffer: ByteBuffer, private val fence: () -> Uni
  * The gamepad file itself, mapped shared so the game's mapping sees every write. The fence is a
  * real full barrier (libinputfence.so): the reader is another process on another core.
  */
-class GamepadFile private constructor(private val file: RandomAccessFile, buffer: ByteBuffer) : AutoCloseable {
-    private val writer = GamepadWriter(buffer) { nativeFence() }
+class GamepadFile private constructor(
+    private val file: RandomAccessFile,
+    buffer: ByteBuffer,
+    fence: () -> Unit,
+) : AutoCloseable {
+    private val writer = GamepadWriter(buffer, fence)
 
     init {
         writer.write(PadState.NEUTRAL)
@@ -143,17 +147,20 @@ class GamepadFile private constructor(private val file: RandomAccessFile, buffer
     }
 
     companion object {
-        init {
+        private val nativeBarrier by lazy {
             System.loadLibrary("inputfence")
+            ::nativeFence
         }
 
         /** Creates (or reuses) [path] as a 32-byte gamepad file: a connected, neutral pad. */
-        fun open(path: File): GamepadFile {
+        fun open(path: File): GamepadFile = open(path, nativeBarrier)
+
+        internal fun open(path: File, fence: () -> Unit): GamepadFile {
             val file = RandomAccessFile(path, "rw")
             try {
                 file.setLength(GamepadLayout.SIZE.toLong())
                 val buffer = file.channel.map(FileChannel.MapMode.READ_WRITE, 0, GamepadLayout.SIZE.toLong())
-                return GamepadFile(file, buffer)
+                return GamepadFile(file, buffer, fence)
             } catch (e: Exception) {
                 file.close()
                 throw e
