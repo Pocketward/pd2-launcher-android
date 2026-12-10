@@ -1,16 +1,24 @@
 name: Problem report
-description: Something does not work in PD2 Launcher for Android.
+description: Report a problem with PD2 Launcher for Android. Please include logs if you can.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Logs help us find the problem much faster.** Before you send this report:
-        1. In the app, open **Settings → Help** and turn on **Detailed logging**.
-        2. Do again what causes the problem.
-        3. Open **Settings → Help → Save logs**, save the file, and drag it into "What is the problem?" below.
+        ## How to share your logs
 
-        Turn Detailed logging off again after you send the logs.
+        We need logs to diagnose most problems. **Reports without logs may go unanswered.**
+
+        1. If you can reproduce the problem, turn on **Detailed logging** in **Settings → Help** and repeat the steps that caused it.
+        2. In the launcher, open **Settings → Help → Save logs** and save the ZIP file to **Downloads**.
+        3. Turn off **Detailed logging** if you enabled it, then attach the ZIP below.
+  - type: upload
+    id: logs
+    attributes:
+      label: Attach the log ZIP (optional)
+      description: This report is public. Check the logs for character names and network addresses before uploading.
+    validations:
+      required: false
   - type: input
     id: app-version
     attributes:
@@ -47,6 +55,13 @@ body:
     id: problem
     attributes:
       label: What is the problem?
-      description: "What did you do, what did you expect, and what happened? Attach the logs file here (Settings → Help → Save logs)."
+      description: What did you do, what did you expect, and what happened?
     validations:
       required: true
+  - type: checkboxes
+    id: logs-acknowledgment
+    attributes:
+      label: Before you submit
+      options:
+        - label: I know where to get logs (**Settings → Help → Save logs**) and understand that reports without logs may go unanswered.
+          required: true
