@@ -63,5 +63,5 @@ body:
     attributes:
       label: Before you submit
       options:
-        - label: I know where to get logs (**Settings → Help → Save logs**) and understand that reports without logs may go unanswered.
+        - label: I know where to get logs (Settings → Help → Save logs) and understand that reports without logs may go unanswered.
           required: true
