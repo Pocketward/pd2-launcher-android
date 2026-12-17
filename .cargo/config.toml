@@ -1,0 +1,4 @@
+# Keep compile-time constants reproducible in engine builds using const-random.
+# The Android export preserves the same Cargo configuration as the source tree.
+[env]
+CONST_RANDOM_SEED = "pd2-launcher"

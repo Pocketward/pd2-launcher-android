@@ -1,0 +1,269 @@
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2461,6 +2461,22 @@ handle_trace(struct vk_queue *queue, str
+    return result;
+ }
+ 
++/* Only call for an accepted submission. No other queue needs to be locked
++ * or idled to retire its resources. An allocation error while waiting does
++ * not make resources safe to destroy; querying the fence needs no wait array.
++ */
++VkResult
++wsi_drain_present_fence(const struct wsi_device *wsi, VkDevice device, VkFence fence)
++{
++   VkResult result = wsi->WaitForFences(device, 1, &fence, true, UINT64_MAX);
++   while (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
++      result = wsi->GetFenceStatus(device, fence);
++      if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
++         os_time_sleep(1000);
++   }
++   return result;
++}
++
+ /* You can treat this like vkQueueSubmit2() except that it doesn't obey the
+  * implicit ordering of submits to queues.  Instead, each submit needs
+  * explicit semaphores to ensure ordering.
+@@ -2470,9 +2486,16 @@ wsi_queue_submit2_unordered(const struct
+                             struct vk_queue *queue,
+                             const VkSubmitInfo2 *info,
+                             uint32_t fence_count,
+-                            const VkFence *fences)
++                            const VkFence *fences,
++                            bool *const *submitted)
+ {
+-   if (!wsi->disable_unordered_submits &&
++   bool track = false;
++   for (uint32_t i = 0; i < fence_count; i++)
++      track |= submitted[i] != NULL;
++
++   /* A partial sync payload copy cannot report which fences it installed.
++    * Submit tracked fences on the queue, including empty timing presents. */
++   if (!track && !wsi->disable_unordered_submits &&
+        info->commandBufferInfoCount == 0 &&
+        queue->base.device->copy_sync_payloads != NULL) {
+       /* This helper is unordered so if there are no command buffers, we can
+@@ -2493,14 +2516,28 @@ wsi_queue_submit2_unordered(const struct
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   if (fence_count > 0 && submitted[0])
++      *submitted[0] = true;
+    for (uint32_t i = 1; i < fence_count; i++) {
+       const VkSubmitInfo2 submit_info = {
+          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+       };
+       result = wsi->QueueSubmit2(vk_queue_to_handle(queue),
+                                  1, &submit_info, fences[i]);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         /* The first submit contains ALL blits, including images whose own
++          * fence hasn't been submitted. Retire that work before returning. */
++         if (track && result != VK_ERROR_DEVICE_LOST) {
++            for (uint32_t j = 0; j < i; j++) {
++               if (wsi_drain_present_fence(wsi, vk_device_to_handle(queue->base.device),
++                                           fences[j]) == VK_ERROR_DEVICE_LOST)
++                  return VK_ERROR_DEVICE_LOST;
++            }
++         }
+          return result;
++      }
++      if (submitted[i])
++         *submitted[i] = true;
+    }
+ 
+    return VK_SUCCESS;
+@@ -2565,6 +2602,9 @@ wsi_common_queue_present(const struct ws
+          if (results[i] != VK_SUCCESS)
+             continue;
+       } else {
++         struct wsi_image *image = swapchain->get_wsi_image(swapchain, image_index);
++         if (swapchain->present_thread_waits_fences && !image->present_fence_submitted)
++            continue;
+          MESA_TRACE_SCOPE("throttle");
+          results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                          1, &swapchain->fences[image_index],
+@@ -2576,6 +2616,7 @@ wsi_common_queue_present(const struct ws
+                                        1, &swapchain->fences[image_index]);
+          if (results[i] != VK_SUCCESS)
+             continue;
++         image->present_fence_submitted = false;
+       }
+    }
+ 
+@@ -2797,7 +2838,16 @@ wsi_common_queue_present(const struct ws
+       STACK_ARRAY(VkFence, fences,
+                   pPresentInfo->swapchainCount *
+                   ARRAY_SIZE(image_signal_infos[0].fences));
++      STACK_ARRAY(bool *, submitted,
++                  pPresentInfo->swapchainCount * ARRAY_SIZE(image_signal_infos[0].fences));
+       uint32_t command_buffer_count = 0, signal_semaphore_count = 0, fence_count = 0;
++      if (!submitted || !fences || !signal_semaphore_infos || !command_buffer_infos) {
++         for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
++            if (results[i] == VK_SUCCESS || results[i] == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT)
++               results[i] = VK_ERROR_OUT_OF_HOST_MEMORY;
++         }
++         goto finish_submit;
++      }
+ 
+       for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+          VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
+@@ -2816,8 +2866,12 @@ wsi_common_queue_present(const struct ws
+                signal_semaphore_infos[signal_semaphore_count++] =
+                      image_signal_infos[i].semaphore_infos[j];
+             }
+-            for (uint32_t j = 0; j < image_signal_infos[i].fence_count; j++)
++            for (uint32_t j = 0; j < image_signal_infos[i].fence_count; j++) {
++               /* First is the image throttle fence, second is the optional client's. */
++               submitted[fence_count] = j == 0 && swapchain->present_thread_waits_fences
++                                      ? &image->present_fence_submitted : NULL;
+                fences[fence_count++] = image_signal_infos[i].fences[j];
++            }
+          }
+ 
+          if (results[i] != VK_SUCCESS)
+@@ -2883,7 +2937,7 @@ wsi_common_queue_present(const struct ws
+          .pSignalSemaphoreInfos = signal_semaphore_infos,
+       };
+       VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
+-                                                    fence_count, fences);
++                                                    fence_count, fences, submitted);
+       if (result != VK_SUCCESS) {
+          /* If this failed, everything failed */
+          for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+@@ -2892,6 +2946,8 @@ wsi_common_queue_present(const struct ws
+          }
+       }
+ 
++finish_submit:
++      STACK_ARRAY_FINISH(submitted);
+       STACK_ARRAY_FINISH(fences);
+       STACK_ARRAY_FINISH(signal_semaphore_infos);
+       STACK_ARRAY_FINISH(command_buffer_infos);
+@@ -2943,10 +2999,13 @@ wsi_common_queue_present(const struct ws
+          .signalSemaphoreInfoCount = image_signal_infos[i].semaphore_count,
+          .pSignalSemaphoreInfos = image_signal_infos[i].semaphore_infos,
+       };
++      bool *submitted[ARRAY_SIZE(image_signal_infos[i].fences)] = {
++         swapchain->present_thread_waits_fences ? &image->present_fence_submitted : NULL,
++      };
+       results[i] = wsi_queue_submit2_unordered(wsi, swapchain->blit.queue,
+                                                &submit_info,
+                                                image_signal_infos[i].fence_count,
+-                                               image_signal_infos[i].fences);
++                                               image_signal_infos[i].fences, submitted);
+    }
+ 
+    /* Finally, we can present */
+@@ -2993,7 +3052,7 @@ wsi_common_queue_present(const struct ws
+ #endif
+       }
+ 
+-      if (swapchain->sw) {
++      if (swapchain->sw && !swapchain->present_thread_waits_fences) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -180,6 +180,8 @@ struct wsi_image {
+     * on the CPU side via acquire_next_image.
+     */
+    bool acquired;
++   /* The async present queue accepted this image's throttle fence. */
++   bool present_fence_submitted;
+    uint64_t present_serial;
+ 
+    struct wsi_image_explicit_sync_timeline explicit_sync[WSI_ES_COUNT];
+@@ -245,6 +247,10 @@ struct wsi_swapchain {
+     */
+    VkSemaphore present_id_timeline;
+    bool present_wait_enabled;
++   /* A software swapchain whose present thread waits for each image's fence itself:
++    * vkQueuePresentKHR then does not wait for the GPU.
++    */
++   bool present_thread_waits_fences;
+ 
+    int signal_dma_buf_from_semaphore;
+    /**
+@@ -385,6 +391,9 @@ wsi_swapchain_get_present_mode(struct ws
+ 
+ void wsi_swapchain_finish(struct wsi_swapchain *chain);
+ 
++VkResult wsi_drain_present_fence(const struct wsi_device *wsi,
++                                 VkDevice device, VkFence fence);
++
+ uint32_t
+ wsi_select_memory_type(const struct wsi_device *wsi,
+                        VkMemoryPropertyFlags req_flags,
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -3498,6 +3498,22 @@ x11_present_compute_target_msc(struct x1
+    return minimum_msc;
+ }
+ 
++static VkResult
++x11_wait_present_fence(struct x11_swapchain *chain, uint32_t image_index)
++{
++   /* Destruction marks the chain out of date before joining this worker. */
++   uint64_t timeout = chain->base.present_thread_waits_fences ? 100000000ull : UINT64_MAX;
++   VkResult result;
++   do {
++      result = chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                               &chain->base.fences[image_index], true, timeout);
++      if (result != VK_TIMEOUT)
++         break;
++      result = x11_swapchain_read_status_atomic(chain);
++   } while (result >= 0);
++   return result;
++}
++
+ /**
+  * Presentation thread.
+  *
+@@ -3548,13 +3564,13 @@ x11_manage_present_queue(void *state)
+       bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
+             chain, wsi_conn, &chain->images[image_index].timing_request);
+ 
+-      if (need_fence_wait || need_timing_fence_wait) {
++      /* Also wait before software presentation reads the submitted image. */
++      if (chain->base.present_thread_waits_fences || need_fence_wait || need_timing_fence_wait) {
+          MESA_TRACE_SCOPE("wait fence");
+-         result = chain->base.wsi->WaitForFences(chain->base.device, 1,
+-                                                 &chain->base.fences[image_index],
+-                                                 true, UINT64_MAX);
++         result = x11_wait_present_fence(chain, image_index);
+          if (result != VK_SUCCESS) {
+-            result = VK_ERROR_OUT_OF_DATE_KHR;
++            if (result != VK_ERROR_DEVICE_LOST)
++               result = VK_ERROR_OUT_OF_DATE_KHR;
+             break;
+          }
+       }
+@@ -4000,6 +4017,15 @@ x11_swapchain_destroy(struct wsi_swapcha
+    thrd_join(chain->queue_manager, NULL);
+    thrd_join(chain->event_manager, NULL);
+ 
++   if (chain->base.present_thread_waits_fences) {
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         if (chain->images[i].base.present_fence_submitted &&
++             wsi_drain_present_fence(chain->base.wsi, chain->base.device,
++                                     chain->base.fences[i]) == VK_ERROR_DEVICE_LOST)
++            break;
++      }
++   }
++
+ #ifdef __linux__
+    /* Before the acquire queue goes: the direct present's reader pushes to it. */
+    if (chain->direct != NULL) {
+@@ -4282,6 +4308,11 @@ x11_surface_create_swapchain(VkIcdSurfac
+ 
+    chain->base.destroy = x11_swapchain_destroy;
+    chain->base.get_wsi_image = x11_get_wsi_image;
++   /* The software present reads each image on the CPU, after its present thread has waited
++    * for the image's fence: vkQueuePresentKHR's caller (Zink's submit thread) is not held up
++    * by the GPU, so the next frame's work reaches the GPU meanwhile.
++    */
++   chain->base.present_thread_waits_fences = chain->base.sw;
+ #ifdef __linux__
+    chain->base.direct_blit = x11_direct_blit;
+ #endif

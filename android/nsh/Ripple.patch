@@ -1,0 +1,26 @@
+--- a/Ripple.java
++++ b/Ripple.java
+@@ -35,12 +35,21 @@
+     @Override
+     protected boolean onStateChange(int[] state) {
+         boolean now = false;
+-        for (int s : state) {
+-            if (s == android.R.attr.state_pressed) now = true;
++        int focus = -1;
++        for (int index = 0; index < state.length; index++) {
++            if (state[index] == android.R.attr.state_pressed) now = true;
++            if (state[index] == android.R.attr.state_focused) focus = index;
+         }
+         if (now != pressed) {
+             pressed = now;
+             changedAt = SystemClock.uptimeMillis();
++        }
++        // The launcher paints focus separately from Android's press and hover feedback.
++        if (focus != -1) {
++            int[] rippleState = new int[state.length - 1];
++            System.arraycopy(state, 0, rippleState, 0, focus);
++            System.arraycopy(state, focus + 1, rippleState, focus, state.length - focus - 1);
++            return super.onStateChange(rippleState);
+         }
+         return super.onStateChange(state);
+     }

@@ -1,0 +1,9 @@
+{
+  "name": "PD2 Launcher",
+  "id": "io.github.kapdon.pd2-launcher",
+  "version": "1.0.0",
+  "build": 1,
+  "theme": "theme.json",
+  "window": { "titleBar": { "style": "hidden", "height": 48 } },
+  "capabilities": { "host": ["launcher.snapshot", "launcher.action"] }
+}

@@ -11,10 +11,11 @@ Basic logs are enough to tell us what kind of problem you have, and to set up yo
 | Your device: CPU, memory, GPU and its driver, screen, Android build, heat state | Yes | Yes |
 | Every app setting, and PD2's settings files | Yes | Yes |
 | Errors, and each wait of more than 1 s for a new picture | Yes | Yes |
-| The kinds of controllers and input devices (never their names) | Yes | Yes |
+| Each controller's name and kind, and the kinds of other input devices | Yes | Yes |
 | The game's frame rate and CPU use | Every 30 s | Every 10 s |
 | Where each frame's time goes (the frame split) | Every 30 s | Every 10 s |
 | A frame summary at the end of each game | Yes | Yes |
+| The graphics libraries that the game loaded, and how its first frames reached the screen | Yes | Yes |
 | The display's statistics | No | Every 5 s |
 | Where the pointer's delay goes | No | Yes |
 | Your controller's keys and the pointer's moves (never a keyboard's keys) | No | Yes |
@@ -25,7 +26,7 @@ Basic logs are enough to tell us what kind of problem you have, and to set up yo
 | Every line of the official PD2 launcher's run | No | Yes |
 | The server status on the Play screen | No | Yes |
 
-The logs contain no CD keys and no passwords. They can show your character names and network addresses.
+The logs contain no CD keys and no passwords. They can show your character names, your controllers' names and network addresses.
 
 Detailed logging uses a little more CPU time, and the logs fill up faster. Turn it off when you have sent your logs.
 

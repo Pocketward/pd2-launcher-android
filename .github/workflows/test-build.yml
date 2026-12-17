@@ -28,6 +28,10 @@ concurrency:
   group: test-build-${{ github.ref }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    working-directory: android
+
 jobs:
   # The test's label and base release.
   tag:
@@ -129,7 +133,8 @@ jobs:
           path: |
             ~/.cache/pd2-android/gradle/caches
             ~/.cache/pd2-android/gradle/wrapper
-          key: gradle-release-${{ hashFiles('gradle/verification-metadata.xml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'build.gradle.kts', 'settings.gradle.kts') }}
+            ~/.cache/pd2-android/gradle/native-shell
+          key: gradle-release-${{ hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', 'android/build.gradle.kts', 'android/settings.gradle.kts', 'android/nsh/prepare-aar.sh', 'shared/nsh/build-ui.sh') }}
           restore-keys: gradle-release-
 
       - name: Write the release key
@@ -207,6 +212,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.apk.outputs.name }}
-          path: test-build/
+          path: android/test-build/
           if-no-files-found: error
           retention-days: 7

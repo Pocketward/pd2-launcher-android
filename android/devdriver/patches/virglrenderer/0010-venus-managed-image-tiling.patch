@@ -1,0 +1,126 @@
+Subject: [PATCH] venus: limit managed images to supported tilings
+
+The Android memory bridge cannot back an unprotected linear image with a
+coherent guest mapping. Its ordinary linear format features are already zero.
+A public DRM_FORMAT_MOD_LINEAR entry must match those features and have
+nonzero features. Do not advertise the modifier extension or accept its
+image tiling on this bridge. The existing X WSI can present an optimal image
+using a staging buffer. Native drivers and other Venus transports keep their
+own capabilities.
+
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -56,6 +56,13 @@
+ vkr_physical_device_destroy(struct vkr_context *ctx,
+                             struct vkr_physical_device *physical_dev);
+ 
++static inline bool
++vkr_physical_device_supports_tiling(const struct vkr_physical_device *physical_dev,
++                                    VkImageTiling tiling)
++{
++   return !physical_dev->memory_plan.active || tiling == VK_IMAGE_TILING_OPTIMAL;
++}
++
+ static inline void
+ vkr_physical_device_mem_type_spoof(const struct vkr_physical_device *physical_dev,
+                                    uint32_t *mem_type_bits)
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -331,6 +331,14 @@
+ static bool
+ vkr_physical_device_hides_extension(const char *name, VkDriverId driver_id)
+ {
++#ifdef VKR_HOST_MEMORY_BRIDGE
++   /* The app's scanout import uses DRM_FORMAT_MOD_LINEAR. That modifier must
++    * match ordinary linear tiling, including a coherent guest-visible type.
++    * Managed images cannot provide it. Keep native Vulkan and other transports
++    * independent of this restriction. */
++   if (!strcmp(name, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME))
++      return true;
++#endif
+    if (vkr_name_in_list(getenv("PD2_VKR_HIDE_EXTENSIONS"), name)) {
+       vkr_log("hiding %s from the guest (PD2_VKR_HIDE_EXTENSIONS)", name);
+       return true;
+@@ -753,7 +761,7 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+-   if (physical_dev->memory_plan.active && args->tiling == VK_IMAGE_TILING_LINEAR) {
++   if (!vkr_physical_device_supports_tiling(physical_dev, args->tiling)) {
+       memset(args->pImageFormatProperties, 0, sizeof(*args->pImageFormatProperties));
+       args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
+       return;
+@@ -773,8 +781,7 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+-   if (physical_dev->memory_plan.active &&
+-       args->tiling == VK_IMAGE_TILING_LINEAR) {
++   if (!vkr_physical_device_supports_tiling(physical_dev, args->tiling)) {
+       *args->pPropertyCount = 0;
+       return;
+    }
+@@ -876,7 +883,7 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+-   if (physical_dev->memory_plan.active && args->pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++   if (!vkr_physical_device_supports_tiling(physical_dev, args->pImageFormatInfo->tiling)) {
+       memset(&args->pImageFormatProperties->imageFormatProperties, 0, sizeof(VkImageFormatProperties));
+       args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
+       return;
+@@ -895,8 +902,7 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+-   if (physical_dev->memory_plan.active &&
+-       args->pFormatInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++   if (!vkr_physical_device_supports_tiling(physical_dev, args->pFormatInfo->tiling)) {
+       *args->pPropertyCount = 0;
+       return;
+    }
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -21,11 +21,11 @@
+       return;
+    }
+    const VkImageCreateInfo info = *args->pCreateInfo;
++   if (!vkr_physical_device_supports_tiling(phys, info.tiling)) {
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
+    struct vkr_resource_memory memory = vkr_image_memory_info(phys, &info);
+-   if (info.tiling == VK_IMAGE_TILING_LINEAR) {
+-      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
+-      return;
+-   }
+    struct vkr_image *obj = vkr_image_create(ctx, args);
+    if (!obj)
+       return;
+@@ -254,7 +254,7 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+-   if (dev->physical_device->memory_plan.active && args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++   if (!vkr_physical_device_supports_tiling(dev->physical_device, args->pInfo->pCreateInfo->tiling)) {
+       args->pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
+       return;
+    }
+@@ -327,7 +327,7 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+-   if (dev->physical_device->memory_plan.active && args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++   if (!vkr_physical_device_supports_tiling(dev->physical_device, args->pInfo->pCreateInfo->tiling)) {
+       args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
+       VkMemoryDedicatedRequirements *dedicated = vkr_find_struct(args->pMemoryRequirements->pNext,
+                                                                  VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
+@@ -350,7 +350,7 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+-   if (dev->physical_device->memory_plan.active && args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++   if (!vkr_physical_device_supports_tiling(dev->physical_device, args->pInfo->pCreateInfo->tiling)) {
+       *args->pSparseMemoryRequirementCount = 0;
+       return;
+    }

@@ -1,5 +1,5 @@
 # The release build. Each export is one commit on main whose message is its
-# version (vX.Y.Z or vX.Y.Z-betaN). A push to main whose commit carries that
+# version (vX.Y.Z or vX.Y.Z-beta.N). A push to main whose commit carries that
 # version's tag builds and publishes that release; a push to main whose commit
 # has no tag yet is a release candidate, built into a draft release (below);
 # workflow_dispatch builds a given tag again, or main's head as a candidate, or
@@ -38,7 +38,7 @@
 # still be on main; the tag must still not exist when the APK is published on a
 # draft release of the tag that targets that commit (a draft's files are
 # replaced, and a newer candidate moves its target). The engine is the one of
-# the same commit (core/, engine/build.sh).
+# the same commit (repository root, android/engine/build.sh).
 # Publishing the draft after its test makes the tag on that commit; that builds
 # nothing, because the tag's release is published with its files.
 #
@@ -123,7 +123,7 @@ jobs:
           INPUT_VERIFY: ${{ inputs.verify }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          pattern='^v[0-9]+\.[0-9]{1,2}\.[0-9]{1,2}(-beta\.([1-9]|[1-8][0-9]|9[0-8]))?$'
           # The published release of a tag as JSON, nothing when there is none (HTTP 404); any other
           # error fails. gh writes an error's body to standard output.
           published() {
@@ -318,7 +318,7 @@ jobs:
           reuse=false
           if [[ $CANDIDATE == true ]]; then
             # Only a candidate has the checkout, and only a candidate reads this name.
-            APK=$(./apk-name.sh "${TAG#v}")
+            APK=$(cd android && ./apk-name.sh "${TAG#v}")
             head=$(git ls-remote origin refs/heads/main | cut -f1)
             [[ $head == "$COMMIT" ]] ||
               { echo "::error::a newer export replaced this candidate: main's head is ${head:-unknown}, not $COMMIT; nothing is built and the draft $TAG is not changed"; exit 1; }
@@ -360,6 +360,9 @@ jobs:
       commit: ${{ needs.tag.outputs.commit }}
 
   apk:
+    defaults:
+      run:
+        working-directory: android
     needs: [tag, build]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
@@ -407,7 +410,8 @@ jobs:
           path: |
             ~/.cache/pd2-android/gradle/caches
             ~/.cache/pd2-android/gradle/wrapper
-          key: gradle-release-${{ hashFiles('gradle/verification-metadata.xml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'build.gradle.kts', 'settings.gradle.kts') }}
+            ~/.cache/pd2-android/gradle/native-shell
+          key: gradle-release-${{ hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', 'android/build.gradle.kts', 'android/settings.gradle.kts', 'android/nsh/prepare-aar.sh', 'shared/nsh/build-ui.sh') }}
           restore-keys: gradle-release-
 
       - name: Write the release key
@@ -451,11 +455,11 @@ jobs:
             { echo "::error::the APK's versionName is $version_name, not the tag's ${TAG#v}"; exit 1; }
           # A beta's name carries its code, and the app reads that code from the name (apk-name.sh).
           apk=$(./apk-name.sh "$version_name")
-          [[ $version_name != *-* || $apk == "pd2-launcher-android-$version_name-$version_code.apk" ]] ||
+          [[ $version_name != *-beta.* || $apk == "pd2-launcher-android-$version_name-$version_code.apk" ]] ||
             { echo "::error::the APK's versionCode is $version_code, not the one in its name $apk"; exit 1; }
           # A beta takes the code of the newest published Stable (betaBase), so that they replace each
           # other in place: an older base is refused (beta-base-gate.sh). A Stable is not checked.
-          if [[ $version_name == *-* ]]; then
+          if [[ $version_name == *-beta.* ]]; then
             stables=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
               --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
             ./beta-base-gate.sh "$version_name" "$version_code" <<<"$stables"
@@ -470,7 +474,6 @@ jobs:
           grep -q '^# pg_map_id: ' app/build/outputs/mapping/release/mapping.txt ||
             { echo "::error::the build wrote no R8 mapping (app/build/outputs/mapping/release/mapping.txt)"; exit 1; }
           cp app/build/outputs/mapping/release/mapping.txt "release/$mapping"
-          engine_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$(engine/build.sh --source)/Cargo.toml" | head -n 1)
           {
             echo "$NOTES_BEGIN"
             echo "PD2 Launcher for Android $TAG."
@@ -478,7 +481,7 @@ jobs:
             echo "- \`$apk\`: package \`$package\`, versionName $version_name, versionCode $version_code; SHA-256 in \`$apk.sha256\`."
             echo "- Signed with the certificate whose SHA-256 is \`$certificate\`."
             echo "- \`$mapping\`: R8's mapping of this build, which gives the real classes and lines of a stack trace back (retrace)."
-            echo "- Engine: PD2 Launcher engine $engine_version, from \`core/\` of the same commit."
+            echo "- Engine: PD2 Launcher engine, from the repository root at the same commit."
             echo
             echo "<!-- ci-build commit=$COMMIT apk-sha256=$(cut -d' ' -f1 "release/$apk.sha256") mapping-sha256=$(sha256sum < "release/$mapping" | cut -d' ' -f1) -->"
             echo "$NOTES_END"
@@ -493,8 +496,8 @@ jobs:
         with:
           name: ${{ steps.apk.outputs.name }}-verify
           path: |
-            release/*.apk
-            release/*.apk.sha256
+            android/release/*.apk
+            android/release/*.apk.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -577,7 +580,7 @@ jobs:
             fi
           }
           prerelease=()
-          [[ $TAG == *-* ]] && prerelease=(--prerelease)
+          [[ $TAG == *-beta.* ]] && prerelease=(--prerelease)
           files=(release/*.apk release/*.apk.sha256 release/*-mapping.txt)
           if [[ -n $CANDIDATE ]]; then
             head=$(git ls-remote origin refs/heads/main | cut -f1)

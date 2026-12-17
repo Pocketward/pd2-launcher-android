@@ -1,0 +1,158 @@
+Subject: [PATCH] wsi/x11: pair direct output with its window and extent
+
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -2216,37 +2216,36 @@
+ #endif
+ 
+ #ifdef __linux__
+-/* Direct present into the app's buffers. When PD2_PRESENT_SOCKET names the
+- * app's socket, the software path asks the app for as many buffers as the
+- * swapchain has images (AHardwareBuffers, sent as
+- * AHardwareBuffer_sendHandleToUnixSocket writes them), imports each buffer's
+- * first descriptor as a linear dma-buf image, and on a present blits the
+- * swapchain image on the GPU into a free buffer instead of reading it back
+- * for PutImage; the queue thread then tells the app which buffer to show,
+- * and the image goes back to the acquire queue at once. The app gives a
+- * buffer back once the compositor has replaced it on the screen, with its
+- * release fence; the buffer is free again once that fence has signalled.
+- * A present waits, at most 100 ms, for a free buffer (with patch 0008 the
+- * app has one buffer more than the images and keeps only the newest
+- * frame, so one is free at once; 0008's clock paces). Once set up, the
+- * swapchain names its window in the root window's _PD2_PRESENT_WINDOW
+- * property, from which x-input-relay tells the app where that window is on
+- * the X screen and whether anything else shows there (a full-screen window,
+- * or a windowed game's, which the X screen shows at an offset). The app
+- * chooses between its buffers and the X screen with the word at byte 192 of
+- * the present counter's page (zero: PutImage, as while another window shows
+- * on the X screen); a present with no free buffer after the wait goes
+- * through PutImage too. Anything that fails leaves the swapchain on
+- * PutImage. Once the direct present ends (the app gone, a failed send, the
+- * swapchain closing), the socket is shut down, so the app stops showing
+- * its buffers instead of the last frame staying on the screen.
++/* Direct presentation into the Android app's buffers. The guest connects
++ * to PD2_PRESENT_SOCKET and sends its X window ID, swapchain extent and
++ * requested pool size. The app replies with the complete native handles.
++ * The swapchain enables direct blits only if it can import the whole pool
++ * into the rendering device in a supported format.
++ *
++ * The X relay observes the active and pending windows. The app publishes
++ * their eligible (window, extent) pairs on the present counter page.
++ * A grant belongs to that drawable, including its size. A hidden window
++ * or an old swapchain after resize must keep its X pixels up to date.
++ * The app promotes a replacement only after receiving a valid first frame.
++ *
++ * The game's swapchain images and the Android display slots are separate.
++ * A present blits to a free slot on the GPU. The queue thread hands the
++ * finished buffer to the app, then returns the game image to the swapchain.
++ * Android can retain a display slot across several game frames. A returned
++ * slot carrying a fence stays held until that fence signals successfully.
++ *
++ * An ineligible window can use PutImage while a healthy pool stays open.
++ * An import refusal, a terminal release error or exhaustion of the slot
++ * wait retires the direct route. The app can then show the underlying X
++ * picture. The 100 ms slot wait bounds the route decision. It never
++ * establishes that the compositor has finished reading a buffer.
++ * The same healthy rendering device can deliver subsequent frames to X.
+  *
+  * The socket is AF_UNIX SOCK_SEQPACKET; every message is one struct
+  * pd2_present_msg, a sync_file beside it as SCM_RIGHTS where there is one.
+  */
+ #define SW_DIRECT_MAX_IMAGES 4
+ #define SW_DIRECT_MAX_BUFFERS PD2_PRESENT_MAX_SLOTS
+-#define SW_DIRECT_WANTED_WORD (192 / sizeof(uint32_t))
+ /* GraphicBuffer's flattened form ('GB01'), AOSP libs/ui GraphicBuffer::flatten. */
+ #define SW_DIRECT_GB01 0x47423031
+ #define SW_DIRECT_GB01_WIDTH 1
+@@ -2302,15 +2301,13 @@
+    return n == (ssize_t)sizeof(m);
+ }
+ 
+-/* Whether the app wants the game's frames in its buffers now (else on the
+- * X screen); without the present counter's page, always. */
++/* Direct output belongs to this X window and its current extent. */
+ static bool
+-sw_direct_wanted(void)
++sw_direct_wanted(const struct x11_swapchain *chain)
+ {
+    call_once(&sw_present_counter_once, sw_present_counter_open);
+-   if (!sw_pacing_mapped)
+-      return true;
+-   return __atomic_load_n(&sw_present_counter[SW_DIRECT_WANTED_WORD], __ATOMIC_ACQUIRE) != 0;
++   return pd2_present_window_wanted(sw_pacing_mapped ? sw_present_counter : NULL, chain->window,
++                                    chain->extent.width, chain->extent.height);
+ }
+ 
+ static bool
+@@ -2691,27 +2688,6 @@
+    return true;
+ }
+ 
+-/* Names [window] in its root window's _PD2_PRESENT_WINDOW property (one
+- * WINDOW) for x-input-relay. A newer swapchain names its own; the property
+- * is never removed (a swapchain made again on the same window would lose
+- * it), and a window that has gone is never alone for the relay. */
+-static void
+-sw_direct_name_window(xcb_connection_t *conn, xcb_window_t window)
+-{
+-   static const char name[] = "_PD2_PRESENT_WINDOW";
+-   xcb_intern_atom_cookie_t atom_cookie = xcb_intern_atom(conn, 0, strlen(name), name);
+-   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(conn, window);
+-   xcb_intern_atom_reply_t *atom = xcb_intern_atom_reply(conn, atom_cookie, NULL);
+-   xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(conn, geom_cookie, NULL);
+-   if (atom != NULL && geom != NULL) {
+-      /* Checked: an error stays here, never reaching the game's own error handler. */
+-      free(xcb_request_check(conn, xcb_change_property_checked(conn, XCB_PROP_MODE_REPLACE, geom->root, atom->atom,
+-                                                               XCB_ATOM_WINDOW, 32, 1, &window)));
+-   }
+-   free(atom);
+-   free(geom);
+-}
+-
+ /* Sets up the direct present for a new software swapchain; leaves
+  * chain->direct NULL (PutImage) when it is not wanted or anything fails. */
+ static void
+@@ -2775,7 +2751,7 @@
+       goto fail;
+    }
+    setsockopt(d->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+-   if (!sw_direct_send(d->sock, PD2_MSG_HELLO, 0, chain->extent.width, chain->extent.height, d->count, 0)) {
++   if (!sw_direct_send(d->sock, PD2_MSG_HELLO, chain->window, chain->extent.width, chain->extent.height, d->count, 0)) {
+       why = "HELLO";
+       goto fail;
+    }
+@@ -2783,7 +2759,7 @@
+    int fds[16], nfds;
+    ssize_t got = pd2_recv_packet(d->sock, &m, sizeof(m), 0, NULL, 0, &nfds);
+    if (got != (ssize_t)sizeof(m) || m.magic != PD2_PRESENT_MAGIC || m.version != PD2_PRESENT_VERSION ||
+-       m.type != PD2_MSG_BUFFERS || m.count != d->count ||
++       m.type != PD2_MSG_BUFFERS || m.index != chain->window || m.count != d->count ||
+        m.width != chain->extent.width || m.height != chain->extent.height ||
+        m.format != PD2_PRESENT_RGBA8) {
+       why = "BUFFERS";
+@@ -2839,7 +2815,6 @@
+    }
+    d->reader_started = true;
+    chain->direct = d;
+-   sw_direct_name_window(chain->conn, chain->window);
+    fprintf(stderr, "MESA: direct present: %ux%u, %u images into %u app buffers\n",
+            chain->extent.width, chain->extent.height, chain->base.image_count, d->count);
+    return;
+@@ -2860,7 +2835,7 @@
+    struct sw_direct *d = chain->direct;
+    if (d == NULL || image_index >= SW_DIRECT_MAX_IMAGES || queue_family_index >= d->cmd_buffer_count)
+       return VK_NULL_HANDLE;
+-   bool wanted = sw_direct_wanted();
++   bool wanted = sw_direct_wanted(chain);
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    timespec_add_nsec(&deadline, &deadline, PD2_PRESENT_WAIT_NS);
+@@ -2880,7 +2855,7 @@
+       if (chosen >= 0 || timed_out)
+          break;
+       timed_out = u_cnd_monotonic_timedwait(&d->freed, &d->lock, &deadline) != thrd_success;
+-      wanted = sw_direct_wanted();
++      wanted = sw_direct_wanted(chain);
+    }
+    if (chosen >= 0 && d->cmd_buffers[image_index][chosen][queue_family_index] == VK_NULL_HANDLE)
+       chosen = -1;

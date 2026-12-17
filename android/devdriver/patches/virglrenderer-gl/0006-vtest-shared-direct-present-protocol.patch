@@ -1,0 +1,199 @@
+vtest: use the shared direct-present release contract
+
+--- a/vtest/vtest_app_present.c
++++ b/vtest/vtest_app_present.c
+@@ -35,9 +35,7 @@
+ #include <epoxy/egl.h>
+ #include <epoxy/gl.h>
+ #include <errno.h>
+-#include <linux/sync_file.h>
+-#include <sys/ioctl.h>
+-#include <poll.h>
++#include "pd2_present.h"
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -54,26 +52,13 @@
+ #include "vtest.h"
+ #include "vtest_protocol.h"
+ 
+-#define P2_MAGIC 0x50443250u /* "P2DP" in memory */
+-#define P2_VERSION 1
+-#define P2_HELLO 1
+-#define P2_BUFFERS 2
+-#define P2_PRESENT 3
+-#define P2_RELEASE 4
+-#define P2_AHB_R8G8B8A8 1
+ /* Allow for the displayed frame, a pending transaction and the newest waiting frame.
+  * A picture sample or a late release can temporarily hold the fourth buffer too. */
+ #define P2_COUNT 4
+-/* A frame waits this long at most for a free buffer, as Mesa patch 0004's present does. */
+-#define P2_WAIT_NS 100000000LL
+ /* PRESENT's count: the present mode + 1. FIFO (vsync on): the GLX software path swaps with a swap
+  * interval, and the guest waits for the app's clock before the swap (Mesa patch 0010). */
+ #define P2_MODE_FIFO_PLUS_1 3
+ #define P2_STATS_NS 5000000000LL
+-
+-struct p2_msg {
+-   uint32_t magic, version, type, index, width, height, count, format;
+-};
+ 
+ static struct {
+    bool off;
+@@ -211,7 +196,7 @@
+ 
+ static bool p2_send(uint32_t type, uint32_t index, uint32_t count, int fd)
+ {
+-   struct p2_msg m = { P2_MAGIC, P2_VERSION, type, index, p2.width, p2.height, count, 0 };
++   struct pd2_present_msg m = { PD2_PRESENT_MAGIC, PD2_PRESENT_VERSION, type, index, p2.width, p2.height, count, 0 };
+    struct iovec iov = { &m, sizeof(m) };
+    union {
+       char buf[CMSG_SPACE(sizeof(int))];
+@@ -252,15 +237,13 @@
+       return "no app on the socket";
+    p2.width = width;
+    p2.height = height;
+-   if (!p2_send(P2_HELLO, 0, P2_COUNT, -1))
++   if (!p2_send(PD2_MSG_HELLO, 0, P2_COUNT, -1))
+       return "HELLO";
+-   struct p2_msg m;
+-   ssize_t n;
+-   do {
+-      n = recv(p2.sock, &m, sizeof(m), MSG_TRUNC);
+-   } while (n < 0 && errno == EINTR);
+-   if (n != (ssize_t)sizeof(m) || m.magic != P2_MAGIC || m.version != P2_VERSION || m.type != P2_BUFFERS ||
+-       m.count != P2_COUNT || m.width != width || m.height != height || m.format != P2_AHB_R8G8B8A8)
++   struct pd2_present_msg m;
++   int nfds;
++   ssize_t n = pd2_recv_packet(p2.sock, &m, sizeof(m), 0, NULL, 0, &nfds);
++   if (n != (ssize_t)sizeof(m) || m.magic != PD2_PRESENT_MAGIC || m.version != PD2_PRESENT_VERSION || m.type != PD2_MSG_BUFFERS ||
++       m.count != P2_COUNT || m.width != width || m.height != height || m.format != PD2_PRESENT_RGBA8)
+       return "BUFFERS";
+    for (int b = 0; b < P2_COUNT; b++) {
+       if (AHardwareBuffer_recvHandleFromUnixSocket(p2.sock, &p2.ahb[b]) != 0)
+@@ -296,89 +279,39 @@
+    return NULL;
+ }
+ 
+-/* Receive one RELEASE. Every received descriptor is closed or owned by its slot. */
+-static bool p2_take_release(void)
+-{
+-   struct p2_msg m;
+-   struct iovec iov = { &m, sizeof(m) };
+-   union {
+-      char buf[CMSG_SPACE(sizeof(int))];
+-      struct cmsghdr align;
+-   } control = { 0 };
+-   struct msghdr msg = {
+-      .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.buf, .msg_controllen = sizeof(control.buf),
+-   };
+-   ssize_t n = recvmsg(p2.sock, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+-   if (n < 0)
+-      return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+-   int fd = -1;
+-   bool valid = n == (ssize_t)sizeof(m) && !(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC));
+-   for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
+-      if (c->cmsg_len < CMSG_LEN(0)) {
+-         valid = false;
+-         break;
+-      }
+-      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+-         size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+-         const int *got = (const int *)CMSG_DATA(c);
+-         for (size_t i = 0; i < count; i++) {
+-            if (fd < 0)
+-               fd = got[i];
+-            else {
+-               close(got[i]);
+-               valid = false;
+-            }
++static bool p2_held(void *data, uint32_t b)
++{
++   (void)data;
++   return p2.held[b];
++}
++
++static void p2_release(void *data, uint32_t b)
++{
++   (void)data;
++   p2.held[b] = false;
++}
++
++static int p2_acquire(void)
++{
++   static const struct pd2_release_ops ops = { p2_held, p2_release };
++   const int64_t deadline = p2_now() + PD2_PRESENT_WAIT_NS;
++   for (;;) {
++      int first = -1;
++      for (int b = 0; b < P2_COUNT; b++) {
++         if (!p2.held[b]) {
++            first = b;
++            break;
+          }
+-      }
+-   }
+-   if (!valid || m.magic != P2_MAGIC || m.version != P2_VERSION || m.type != P2_RELEASE ||
+-       m.index >= P2_COUNT || !p2.held[m.index]) {
+-      if (fd >= 0)
+-         close(fd);
+-      return false;
+-   }
+-   p2.held[m.index] = false;
+-   p2.fence[m.index] = fd;
+-   return true;
+-}
+-
+-/* Wait for either a new RELEASE or any of the release fences already received.
+- * A sync_file also becomes readable on error. Only positive status permits reuse. */
+-static int p2_acquire(void)
+-{
+-   const int64_t deadline = p2_now() + P2_WAIT_NS;
+-   for (;;) {
+-      int ready = -1;
+-      struct pollfd fds[1 + P2_COUNT] = { { p2.sock, POLLIN, 0 } };
+-      for (int b = 0; b < P2_COUNT; b++) {
+-         fds[b + 1] = (struct pollfd){ p2.fence[b], POLLIN, 0 };
+-         if (ready < 0 && !p2.held[b] && p2.fence[b] < 0)
+-            ready = b;
+       }
+       int64_t left = deadline - p2_now();
+       if (left <= 0)
+          return -1;
+-      int ret = poll(fds, 1 + P2_COUNT, ready < 0 ? (int)((left + 999999) / 1000000) : 0);
+-      if (ret < 0 && errno == EINTR)
+-         continue;
+-      if (ret < 0 || (fds[0].revents & ~POLLIN))
++      int timeout = first < 0 ? (int)((left + 999999) / 1000000) : 0;
++      int progress = pd2_wait_releases(p2.sock, P2_COUNT, p2.fence, timeout, &ops, NULL);
++      if (progress < 0)
+          return -1;
+-      for (int b = 0; b < P2_COUNT; b++) {
+-         if (!fds[b + 1].revents)
+-            continue;
+-         struct sync_file_info info = { 0 };
+-         if (fds[b + 1].revents != POLLIN ||
+-             ioctl(p2.fence[b], SYNC_IOC_FILE_INFO, &info) != 0 || info.status <= 0)
+-            return -1;
+-         close(p2.fence[b]);
+-         p2.fence[b] = -1;
+-         if (ready < 0)
+-            ready = b;
+-      }
+-      if (fds[0].revents && !p2_take_release())
+-         return -1;
+-      if (ready >= 0 || ret == 0)
+-         return ready;
++      if (first >= 0)
++         return first;
+    }
+ }
+ 
+@@ -454,7 +387,7 @@
+       p2_off("cannot pass or complete the blit fence");
+       return -1;
+    }
+-   bool sent = p2_send(P2_PRESENT, (uint32_t)b, P2_MODE_FIFO_PLUS_1, fd);
++   bool sent = p2_send(PD2_MSG_PRESENT, (uint32_t)b, P2_MODE_FIFO_PLUS_1, fd);
+    if (fd >= 0)
+       close(fd);
+    if (!sent)

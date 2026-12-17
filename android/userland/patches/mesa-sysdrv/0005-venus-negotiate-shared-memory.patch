@@ -1,0 +1,467 @@
+Subject: [PATCH] Venus: negotiate Android shared memory and return allocation and bind errors
+
+The Android vtest renderer reports the memory types it can share with the
+guest CPU. Keep those flags intact and reject devices without coherent
+mappings. Query actual requirements, with matching external handle types for
+creation and maintenance4, and return the renderer's create, allocation and
+bind results before the guest uses its object IDs.
+
+v1.1.3 serializes VkBindMemoryStatus in the input pNext chain although the
+VkResult is output. When vtest parameter 66 is supported, request the
+additional ordered statuses from the renderer. A multi-plane image stays
+in one Vulkan call. Unnegotiated renderers retain the original wire format.
+
+---
+--- a/src/virtio/vtest/vtest_protocol.h
++++ b/src/virtio/vtest/vtest_protocol.h
+@@ -165,6 +165,8 @@ enum vcmd_param  {
+    VCMD_PARAM_HAS_TIMELINE_SYNCOBJ = 2,
+    /* PD2 Launcher: the server has VCMD_PD2_RESOURCE_IMPORT_FD */
+    VCMD_PARAM_PD2_RESOURCE_IMPORT_FD = 64,
++   /* Renderer reports coherent, CPU-shareable types and supports bind replies. */
++   VCMD_PARAM_PD2_EXTERNAL_MEMORY = 66,
+ };
+ #define VCMD_GET_PARAM_SIZE 1
+ #define VCMD_GET_PARAM_PARAM 0
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -16,6 +16,7 @@
+ #include "vn_device.h"
+ #include "vn_device_memory.h"
+ #include "vn_physical_device.h"
++#include "vn_renderer.h"
+ 
+ /* buffer commands */
+ 
+@@ -148,12 +149,18 @@ vn_buffer_get_aligned_memory_requirement
+ 
+ static struct vn_buffer_reqs_cache_entry *
+ vn_buffer_get_cached_memory_requirements(
+-   struct vn_buffer_reqs_cache *cache,
++   struct vn_device *dev,
+    const VkBufferCreateInfo *create_info,
+    struct vn_buffer_memory_requirements *out)
+ {
+-   if (VN_PERF(NO_ASYNC_BUFFER_CREATE))
++   /* The Android renderer may create an external buffer for an ordinary
++    * guest create. Its allocation size and dedicated requirements must come
++    * from that buffer, not an alignment inferred from a different size.
++    */
++   if (dev->renderer->info.has_external_memory_types ||
++       VN_PERF(NO_ASYNC_BUFFER_CREATE))
+       return NULL;
++   struct vn_buffer_reqs_cache *cache = &dev->buffer_reqs_cache;
+ 
+    /* 12.7. Resource Memory Association
+     *
+@@ -257,7 +264,7 @@ vn_buffer_init(struct vn_device *dev,
+ 
+    /* If cacheable and mem requirements found in cache, make async call */
+    struct vn_buffer_reqs_cache_entry *entry =
+-      vn_buffer_get_cached_memory_requirements(cache, create_info,
++      vn_buffer_get_cached_memory_requirements(dev, create_info,
+                                                &buf->requirements);
+ 
+    /* Check size instead of entry->valid to be lock free */
+@@ -338,6 +345,12 @@ vn_buffer_fix_create_info(
+    const VkExternalMemoryHandleTypeFlagBits renderer_handle_type,
+    struct vn_buffer_create_info *local_info)
+ {
++   const VkExternalMemoryBufferCreateInfo *external_info =
++      vk_find_struct_const(create_info->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (!external_info || !external_info->handleTypes ||
++       external_info->handleTypes == renderer_handle_type)
++      return create_info;
++
+    local_info->create = *create_info;
+    void *cur = &local_info->create;
+ 
+@@ -389,14 +402,8 @@ vn_CreateBuffer(VkDevice device,
+       dev->physical_device->external_memory.renderer_handle_type;
+ 
+    struct vn_buffer_create_info local_info;
+-   const VkExternalMemoryBufferCreateInfo *external_info =
+-      vk_find_struct_const(pCreateInfo->pNext,
+-                           EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+-   if (external_info && external_info->handleTypes &&
+-       external_info->handleTypes != renderer_handle_type) {
+-      pCreateInfo = vn_buffer_fix_create_info(
+-         pCreateInfo, renderer_handle_type, &local_info);
+-   }
++   pCreateInfo = vn_buffer_fix_create_info(pCreateInfo, renderer_handle_type,
++                                           &local_info);
+ 
+    struct vn_buffer *buf;
+    VkResult result = vn_buffer_create(dev, pCreateInfo, alloc, &buf);
+@@ -463,8 +470,9 @@ vn_BindBufferMemory2(VkDevice device,
+                      const VkBindBufferMemoryInfo *pBindInfos)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   vn_async_vkBindBufferMemory2(dev->primary_ring, device, bindInfoCount,
+-                                pBindInfos);
++   if (dev->renderer->info.has_external_memory_types)
++      return vn_call_vkBindBufferMemory2_with_status(dev->primary_ring, device,
++                                                     bindInfoCount, pBindInfos);
+ 
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
+       const VkBindMemoryStatus *bind_status =
+@@ -473,6 +481,8 @@ vn_BindBufferMemory2(VkDevice device,
+          *bind_status->pResult = VK_SUCCESS;
+    }
+ 
++   vn_async_vkBindBufferMemory2(dev->primary_ring, device, bindInfoCount,
++                                pBindInfos);
+    return VK_SUCCESS;
+ }
+ 
+@@ -533,10 +543,16 @@ vn_GetDeviceBufferMemoryRequirements(
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_buffer_reqs_cache *cache = &dev->buffer_reqs_cache;
+    struct vn_buffer_memory_requirements reqs = { 0 };
++   struct vn_buffer_create_info local_create;
++   VkDeviceBufferMemoryRequirements local_info = *pInfo;
++   local_info.pCreateInfo = vn_buffer_fix_create_info(
++      pInfo->pCreateInfo, dev->physical_device->external_memory.renderer_handle_type,
++      &local_create);
++   pInfo = &local_info;
+ 
+    /* If cacheable and mem requirements found in cache, skip host call */
+    struct vn_buffer_reqs_cache_entry *entry =
+-      vn_buffer_get_cached_memory_requirements(cache, pInfo->pCreateInfo,
++      vn_buffer_get_cached_memory_requirements(dev, pInfo->pCreateInfo,
+                                                &reqs);
+ 
+    /* Check size instead of entry->valid to be lock free */
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -31,7 +31,10 @@ vn_device_memory_alloc_simple(struct vn_
+ {
+    VkDevice dev_handle = vn_device_to_handle(dev);
+    VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
+-   if (VN_PERF(NO_ASYNC_MEM_ALLOC)) {
++   /* The resource will immediately bind this object ID. Propagate failures
++    * before a later bind can reference an allocation that does not exist.
++    */
++   if (VN_PERF(NO_ASYNC_MEM_ALLOC) || dev->renderer->info.has_external_memory_types) {
+       return vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
+                                       alloc_info, NULL, &mem_handle);
+    }
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -20,6 +20,7 @@
+ #include "vn_device.h"
+ #include "vn_device_memory.h"
+ #include "vn_physical_device.h"
++#include "vn_renderer.h"
+ #include "vn_wsi.h"
+ 
+ #define IMAGE_REQS_CACHE_MAX_ENTRIES 500
+@@ -195,7 +196,11 @@ vn_image_reqs_cache_init(struct vn_devic
+ {
+    struct vn_image_reqs_cache *cache = &dev->image_reqs_cache;
+ 
+-   if (VN_PERF(NO_ASYNC_IMAGE_CREATE))
++   /* vkCreateImage can reject a shared backing for these create parameters.
++    * Query the requirements of the image the Android driver actually created.
++    */
++   if (dev->renderer->info.has_external_memory_types ||
++       VN_PERF(NO_ASYNC_IMAGE_CREATE))
+       return;
+ 
+    cache->ht = _mesa_hash_table_create(NULL, vn_cache_key_hash_function,
+@@ -493,6 +498,12 @@ vn_image_fix_create_info(
+    const VkExternalMemoryHandleTypeFlagBits renderer_handle_type,
+    struct vn_image_create_info *local_info)
+ {
++   const VkExternalMemoryImageCreateInfo *external_info =
++      vk_find_struct_const(create_info->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++   if (!external_info || !external_info->handleTypes ||
++       external_info->handleTypes == renderer_handle_type)
++      return create_info;
++
+    local_info->create = *create_info;
+    void *cur = (void *)&local_info->create;
+ 
+@@ -613,11 +624,8 @@ vn_CreateImage(VkDevice device,
+ #endif
+    } else {
+       struct vn_image_create_info local_info;
+-      if (external_info &&
+-          external_info->handleTypes != renderer_handle_type) {
+-         pCreateInfo = vn_image_fix_create_info(
+-            pCreateInfo, renderer_handle_type, &local_info);
+-      }
++      pCreateInfo = vn_image_fix_create_info(pCreateInfo, renderer_handle_type,
++                                             &local_info);
+ 
+       result = vn_image_create(dev, pCreateInfo, alloc, &img);
+    }
+@@ -687,16 +695,23 @@ vn_GetImageSparseMemoryRequirements2(
+       pSparseMemoryRequirements);
+ }
+ 
+-static void
+-vn_image_fill_bind_memory_status(uint32_t count,
+-                                 const VkBindImageMemoryInfo *infos)
++static VkResult
++vn_image_bind_memory(struct vn_device *dev, uint32_t count,
++                     const VkBindImageMemoryInfo *infos)
+ {
++   VkDevice device = vn_device_to_handle(dev);
++   if (dev->renderer->info.has_external_memory_types)
++      return vn_call_vkBindImageMemory2_with_status(dev->primary_ring, device,
++                                                    count, infos);
++
+    for (uint32_t i = 0; i < count; i++) {
+       const VkBindMemoryStatus *bind_status =
+          vk_find_struct_const(infos[i].pNext, BIND_MEMORY_STATUS);
+       if (bind_status)
+          *bind_status->pResult = VK_SUCCESS;
+    }
++   vn_async_vkBindImageMemory2(dev->primary_ring, device, count, infos);
++   return VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -731,14 +746,9 @@ vn_image_bind_wsi_memory(struct vn_devic
+       assert(info->memory != VK_NULL_HANDLE);
+    }
+ 
+-   vn_async_vkBindImageMemory2(dev->primary_ring, vn_device_to_handle(dev),
+-                               count, local_infos);
+-
++   VkResult result = vn_image_bind_memory(dev, count, local_infos);
+    STACK_ARRAY_FINISH(local_infos);
+-
+-   vn_image_fill_bind_memory_status(count, infos);
+-
+-   return VK_SUCCESS;
++   return result;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -753,12 +763,7 @@ vn_BindImageMemory2(VkDevice device,
+          return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
+    }
+ 
+-   vn_async_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
+-                               pBindInfos);
+-
+-   vn_image_fill_bind_memory_status(bindInfoCount, pBindInfos);
+-
+-   return VK_SUCCESS;
++   return vn_image_bind_memory(dev, bindInfoCount, pBindInfos);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -1005,6 +1010,13 @@ vn_GetDeviceImageMemoryRequirements(
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
++   struct vn_image_create_info local_create;
++   VkDeviceImageMemoryRequirements local_info = *pInfo;
++   local_info.pCreateInfo = vn_image_fix_create_info(
++      pInfo->pCreateInfo, dev->physical_device->external_memory.renderer_handle_type,
++      &local_create);
++   pInfo = &local_info;
++
+    uint8_t key[BLAKE3_KEY_LEN] = { 0 };
+    const bool cacheable =
+       vn_image_get_image_reqs_key(dev, pInfo->pCreateInfo, key);
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1017,7 +1017,7 @@ vn_physical_device_init_queue_family_pro
+    return VK_SUCCESS;
+ }
+ 
+-static void
++static bool
+ vn_physical_device_init_memory_properties(
+    struct vn_physical_device *physical_dev)
+ {
+@@ -1031,6 +1031,28 @@ vn_physical_device_init_memory_propertie
+ 
+    physical_dev->memory_properties = props2.memoryProperties;
+ 
++   VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
++   if (instance->renderer->info.has_external_memory_types) {
++      /* The vtest mapping is shared memory; there are no cache maintenance
++       * operations. The Android renderer advertises only types it can map
++       * coherently in both processes. Keep its cache flags exactly as reported.
++       */
++      bool has_visible = false;
++      for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
++         VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
++         if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
++            if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
++               vn_log(instance, "vtest cannot map non-coherent memory type %u", i);
++               return false;
++            }
++            has_visible = true;
++         }
++      }
++      if (!has_visible)
++         vn_log(instance, "vtest has no coherent host-visible memory type");
++      return has_visible;
++   }
++
+    /* Kernel makes every mapping coherent. If a memory type is truly
+     * incoherent, it's better to remove the host-visible flag than silently
+     * making it coherent. However, for app compatibility purpose, when
+@@ -1039,7 +1061,6 @@ vn_physical_device_init_memory_propertie
+     */
+    bool has_coherent_cached = false;
+    uint32_t first_coherent = VK_MAX_MEMORY_TYPES;
+-   VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
+    for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+       VkMemoryPropertyFlags *flags = &props->memoryTypes[i].propertyFlags;
+       const bool coherent = *flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+@@ -1055,10 +1076,14 @@ vn_physical_device_init_memory_propertie
+       }
+    }
+ 
++   if (first_coherent == VK_MAX_MEMORY_TYPES)
++      return false;
++
+    if (!has_coherent_cached) {
+       props->memoryTypes[first_coherent].propertyFlags |=
+          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
++   return true;
+ }
+ 
+ static void
+@@ -1678,8 +1703,6 @@ vn_physical_device_init(struct vn_physic
+    if (physical_dev->sparse_binding_disabled)
+       vn_physical_device_disable_sparse_binding(physical_dev);
+ 
+-   vn_physical_device_init_memory_properties(physical_dev);
+-
+    result = vn_wsi_init(physical_dev);
+    if (result != VK_SUCCESS)
+       goto fail;
+@@ -1902,7 +1925,8 @@ filter_physical_devices(struct vn_physic
+       /* init renderer version and discard unsupported devices */
+       VkResult result =
+          vn_physical_device_init_renderer_version(physical_dev);
+-      if (result != VK_SUCCESS) {
++      if (result != VK_SUCCESS ||
++          !vn_physical_device_init_memory_properties(physical_dev)) {
+          vn_physical_device_base_fini(&physical_dev->base);
+          continue;
+       }
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -65,6 +65,7 @@ struct vn_renderer_info {
+    } id;
+ 
+    bool has_dma_buf_import;
++   bool has_external_memory_types;
+    bool has_external_sync;
+    bool has_timeline_sync;
+    bool has_implicit_fencing;
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -997,6 +997,8 @@ vtest_init_renderer_info(struct vtest *v
+    info->pci.device_id = VTEST_PCI_DEVICE_ID;
+ 
+    info->has_dma_buf_import = vtest->has_import_fd;
++   info->has_external_memory_types =
++      vtest_vcmd_get_param(vtest, VCMD_PARAM_PD2_EXTERNAL_MEMORY) == 1;
+    info->has_external_sync = false;
+    info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
+    info->has_implicit_fencing = false;
+--- a/subprojects/venus-protocol-1.1.3/templates/driver_commands.h
++++ b/subprojects/venus-protocol-1.1.3/templates/driver_commands.h
+@@ -18,7 +18,14 @@ static inline void vn_submit_${ty.name}(
+         if (!cmd_data)
+             cmd_size = 0;
+     }
++% if ty.name in ('vkBindBufferMemory2', 'vkBindImageMemory2'):
++    /* The extension reply has one VkResult for every entry, in input order. */
++    size_t reply_size = cmd_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT ? vn_sizeof_${ty.name}_reply(${ty.c_func_args()}) : 0;
++    if (cmd_flags & VK_COMMAND_BIND_STATUS_REPLY_BIT_PD2)
++        reply_size += (size_t)bindInfoCount * vn_sizeof_VkResult(NULL);
++% else:
+     const size_t reply_size = cmd_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT ? vn_sizeof_${ty.name}_reply(${ty.c_func_args()}) : 0;
++% endif
+ 
+     struct vn_cs_encoder *enc = vn_ring_submit_command_init(vn_ring, submit, cmd_data, cmd_size, reply_size);
+     if (cmd_size) {
+@@ -55,6 +62,55 @@ static inline ${ty.c_func_ret()} vn_call
+ }
+ </%def>\
+ \
++<%def name="bind_status_call(ty)">\
++static inline bool vn_${ty.name}_status(uint32_t count, ${ty.variables[2].ty.name} infos, struct vn_cs_decoder *dec)
++{
++    bool has_status = false;
++    for (uint32_t i = 0; i < count; i++) {
++        /* Initialize the output before the v1.1.3 input-pNext encoder reads it.
++         * Leave a real failure if command submission cannot allocate its reply.
++         */
++        VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
++        if (dec)
++            vn_decode_VkResult(dec, &result);
++        for (const VkBaseInStructure *p = infos[i].pNext; p; p = p->pNext) {
++            if (p->sType == VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS) {
++                const VkBindMemoryStatus *status = (const VkBindMemoryStatus *)p;
++                if (status->pResult) {
++                    *status->pResult = result;
++                    has_status = true;
++                }
++                break;
++            }
++        }
++    }
++    return has_status;
++}
++
++/* Caller has negotiated VCMD_PARAM_PD2_EXTERNAL_MEMORY. Keep multi-plane
++ * images together and preserve the result of every entry in the original bind.
++ */
++static inline VkResult vn_call_${ty.name}_with_status(struct vn_ring *vn_ring, ${ty.c_func_params()})
++{
++    if (!vn_${ty.name}_status(bindInfoCount, pBindInfos, NULL))
++        return vn_call_${ty.name}(vn_ring, ${ty.c_func_args()});
++
++    if (bindInfoCount > (SIZE_MAX - vn_sizeof_${ty.name}_reply(${ty.c_func_args()})) / vn_sizeof_VkResult(NULL))
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++    struct vn_ring_submit_command submit;
++    vn_submit_${ty.name}(vn_ring, VK_COMMAND_GENERATE_REPLY_BIT_EXT | VK_COMMAND_BIND_STATUS_REPLY_BIT_PD2, ${ty.c_func_args()}, &submit);
++    struct vn_cs_decoder *dec = vn_ring_get_command_reply(vn_ring, &submit);
++    if (!dec)
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++    VkResult result = vn_decode_${ty.name}_reply(dec, ${ty.c_func_args()});
++    vn_${ty.name}_status(bindInfoCount, pBindInfos, dec);
++    vn_ring_free_command_reply(vn_ring, &submit);
++    return result;
++}
++</%def>\
++\
+ <%def name="async_command(ty)">\
+ static inline void vn_async_${ty.name}(struct vn_ring *vn_ring, ${ty.c_func_params()})
+ {
+@@ -142,6 +198,9 @@ ${submit_command(ty)}
+ %   if ty.has_out_ty:
+ ${call_command(ty)}
+ %   endif
++%   if ty.name in ('vkBindBufferMemory2', 'vkBindImageMemory2'):
++${bind_status_call(ty)}
++%   endif
+ ${async_command(ty)}
+ % endfor
+ \
+--- a/subprojects/venus-protocol-1.1.3/xmls/VK_EXT_command_serialization.xml
++++ b/subprojects/venus-protocol-1.1.3/xmls/VK_EXT_command_serialization.xml
+@@ -572,6 +572,8 @@ virtualization or remoting, and are not
+ 
+     <enums name="VkCommandFlagBitsEXT" type="bitmask">
+         <enum bitpos="0"    name="VK_COMMAND_GENERATE_REPLY_BIT_EXT"/>
++        <!-- Negotiated by Android vtest's VCMD_PARAM_PD2_EXTERNAL_MEMORY. -->
++        <enum bitpos="1"    name="VK_COMMAND_BIND_STATUS_REPLY_BIT_PD2"/>
+     </enums>
+ 
+     <extensions>

@@ -1,0 +1,332 @@
+Import Android-owned display targets on the Venus renderer device
+
+The glibc ICD negotiates a private import command with the vtest renderer.
+The renderer consumes complete native handles from the direct setup socket
+before Mesa starts its release reader. Private VkImage wrappers then use the
+ordinary WSI graphics blit, ownership transfers and compositor releases.
+An incompatible native format or a refused slot retires the entire pool.
+
+Applies after the common software WSI and mesa-sysdrv/0001-0006.
+
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -127,6 +127,12 @@ struct vn_renderer_ops {
+     */
+    VkResult (*wait)(struct vn_renderer *renderer,
+                     const struct vn_renderer_wait *wait);
++
++   /* Available only when the presentation transport is negotiated. The
++    * caller owns the socket. Success registers an already-bound VkImage. */
++   VkResult (*import_display_target)(struct vn_renderer *renderer,
++                                     vn_object_id device, vn_object_id image,
++                                     int socket, VkExtent2D extent, VkFormat format);
+ };
+ 
+ struct vn_renderer_shmem_ops {
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "virtio/virtio-gpu/venus_hw.h"
++#include "pd2_venus_display.h"
+ #include <errno.h>
+ #include <netinet/in.h>
+ #include <poll.h>
+@@ -1050,6 +1051,33 @@ vtest_submit(struct vn_renderer *rendere
+    return lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+ }
+ 
++static VkResult
++vtest_import_display_target(struct vn_renderer *renderer,
++                            vn_object_id device, vn_object_id image,
++                            int socket, VkExtent2D extent, VkFormat format)
++{
++   struct vtest *vtest = (struct vtest *)renderer;
++   struct pd2_venus_display_import request = {
++      .width = extent.width, .height = extent.height, .format = format,
++   };
++   pd2_venus_display_put_id(request.device_id, device);
++   pd2_venus_display_put_id(request.image_id, image);
++   const uint32_t header[VTEST_HDR_SIZE] = {
++      [VTEST_CMD_LEN] = sizeof(request) / sizeof(uint32_t),
++      [VTEST_CMD_ID] = PD2_VENUS_DISPLAY_IMPORT,
++   };
++
++   int32_t reply;
++   mtx_lock(&vtest->sock_mutex);
++   vtest_write(vtest, header, sizeof(header));
++   vtest_write(vtest, &request, sizeof(request));
++   vtest_send_fd(vtest, socket);
++   const bool received =
++      vtest_read_reply(vtest, PD2_VENUS_DISPLAY_IMPORT, &reply, sizeof(reply));
++   mtx_unlock(&vtest->sock_mutex);
++   return received ? (VkResult)reply : VK_ERROR_DEVICE_LOST;
++}
++
+ static bool
+ vtest_init_renderer_info(struct vtest *vtest, bool require_external_memory)
+ {
+@@ -1061,6 +1089,9 @@ vtest_init_renderer_info(struct vtest *v
+    info->has_dma_buf_import = vtest->has_import_fd;
+    info->has_external_memory_types =
+       vtest_vcmd_get_param(vtest, VCMD_PARAM_PD2_EXTERNAL_MEMORY) == 1;
++   if (info->has_external_memory_types &&
++       vtest_vcmd_get_param(vtest, PD2_VENUS_DISPLAY_PARAM) == PD2_VENUS_DISPLAY_VERSION)
++      vtest->base.ops.import_display_target = vtest_import_display_target;
+    if (vtest->socket_lost)
+       return false;
+    if (require_external_memory && !info->has_external_memory_types) {
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -18,6 +18,7 @@
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
+ #include "vn_queue.h"
++#include "vn_ring.h"
+ 
+ #ifndef DRM_FORMAT_MOD_LINEAR
+ #define DRM_FORMAT_MOD_LINEAR 0
+@@ -128,6 +129,42 @@ vn_wsi_proc_addr(VkPhysicalDevice physic
+       &physical_dev->instance->base.vk, pName);
+ }
+ 
++static VkResult
++vn_wsi_import_display_targets(VkDevice device, int socket, VkExtent2D extent,
++                              VkFormat format, uint32_t count,
++                              const VkAllocationCallbacks *alloc, VkImage *targets)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   const VkImageCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .imageType = VK_IMAGE_TYPE_2D, .format = format,
++      .extent = { extent.width, extent.height, 1 }, .mipLevels = 1, .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   /* Finish earlier ring commands, including destruction from an old pool,
++    * before the synchronous vtest sideband creates objects on this device. */
++   vn_ring_wait_all(dev->primary_ring);
++   for (uint32_t i = 0; i < count; i++) {
++      /* vn_image_create queries memory requirements before binding. Android
++       * requires the renderer to bind the hardware buffer first, so wrap the
++       * private image here and leave allocation and binding to its owner. */
++      struct vn_image *img = vk_image_create(&dev->base.vk, &info, alloc, sizeof(*img));
++      if (!img)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      vn_object_set_id(img, vn_get_next_obj_id(), VK_OBJECT_TYPE_IMAGE);
++      VkResult result = dev->renderer->ops.import_display_target(
++         dev->renderer, dev->base.id, img->base.id, socket, extent, format);
++      if (result != VK_SUCCESS) {
++         vk_image_destroy(&dev->base.vk, alloc, &img->base.vk);
++         return result;
++      }
++      targets[i] = vn_image_to_handle(img);
++   }
++   return VK_SUCCESS;
++}
++
+ VkResult
+ vn_wsi_init(struct vn_physical_device *physical_dev)
+ {
+@@ -187,6 +224,8 @@ vn_wsi_init(struct vn_physical_device *p
+       return result;
+ 
+    physical_dev->wsi_device.supports_scanout = false;
++   if (physical_dev->instance->renderer->ops.import_display_target)
++      physical_dev->wsi_device.import_display_targets = vn_wsi_import_display_targets;
+    physical_dev->wsi_device.supports_modifiers =
+       physical_dev->base.vk.supported_extensions.EXT_image_drm_format_modifier;
+    physical_dev->base.vk.wsi_device = &physical_dev->wsi_device;
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -93,6 +93,13 @@ struct wsi_device {
+    bool supports_protected[VK_ICD_WSI_PLATFORM_MAX];
+ 
+    bool supports_modifiers;
++   /* Consume the swapchain's native display handles before its release reader
++    * starts. Each returned image owns its imported memory, including any
++    * successful prefix when a later handle is refused. */
++   VkResult (*import_display_targets)(VkDevice device, int socket,
++                                      VkExtent2D extent, VkFormat format,
++                                      uint32_t count, const VkAllocationCallbacks *alloc,
++                                      VkImage *targets);
+    uint32_t maxImageDimension2D;
+    uint32_t optimalBufferCopyRowPitchAlignment;
+    VkPresentModeKHR override_present_mode;
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -2515,6 +2515,13 @@ sw_direct_formats_supported(const struct
+    if (!(src_features & VK_FORMAT_FEATURE_BLIT_SRC_BIT))
+       return false;
+ 
++   if (wsi->import_display_targets) {
++      /* Android RGBA8 maps to UNORM. Preserve the encoding of Zink's
++       * 8-bit window pixels. A blit from sRGB to UNORM would decode them. */
++      return src->format == VK_FORMAT_B8G8R8A8_UNORM ||
++             src->format == VK_FORMAT_R8G8B8A8_UNORM;
++   }
++
+    const VkExternalMemoryHandleTypeFlagBits handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    const VkPhysicalDeviceExternalImageFormatInfo external = {
+       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+@@ -2731,6 +2738,39 @@ sw_direct_record(struct x11_swapchain *c
+    return true;
+ }
+ 
++static const char *
++sw_direct_import_linear_pool(struct x11_swapchain *chain, struct sw_direct *d)
++{
++   for (uint32_t b = 0; b < d->count; b++) {
++      int fds[16], nfds;
++      int32_t words[1024];
++      ssize_t n = pd2_recv_packet(d->sock, words, sizeof(words), 0, fds, 16, &nfds);
++      /* The ints follow the header and must lie within the message. */
++      bool ok = n >= SW_DIRECT_GB01_HEADER * 4 && words[0] == SW_DIRECT_GB01 && nfds >= 1 &&
++                nfds == words[SW_DIRECT_GB01_NUM_FDS] &&
++                words[SW_DIRECT_GB01_NUM_INTS] >= 0 &&
++                words[SW_DIRECT_GB01_NUM_INTS] <= n / 4 - SW_DIRECT_GB01_HEADER &&
++                words[SW_DIRECT_GB01_FORMAT] == PD2_PRESENT_RGBA8 &&
++                (uint32_t)words[SW_DIRECT_GB01_WIDTH] == chain->extent.width &&
++                (uint32_t)words[SW_DIRECT_GB01_HEIGHT] == chain->extent.height &&
++                (uint32_t)words[SW_DIRECT_GB01_STRIDE] >= chain->extent.width &&
++                (uint32_t)words[SW_DIRECT_GB01_STRIDE] <= SW_DIRECT_MAX_STRIDE;
++      int data_fd = ok ? sw_direct_linear_fd(words, nfds) : -1;
++      for (int f = 0; f < nfds; f++) {
++         if (f != data_fd)
++            close(fds[f]);
++      }
++      if (data_fd < 0)
++         return ok ? "unverified or non-linear gralloc layout" : "invalid GraphicBuffer";
++      const int fd = fds[data_fd];
++      bool imported = sw_direct_import(chain, d, b, fd, (uint32_t)words[SW_DIRECT_GB01_STRIDE]);
++      close(fd);
++      if (!imported)
++         return "the GPU refused a buffer";
++   }
++   return NULL;
++}
++
+ /* Sets up the direct present for a new software swapchain; leaves
+  * chain->direct NULL (PutImage) when it is not wanted or anything fails. */
+ static void
+@@ -2743,16 +2783,17 @@ sw_direct_open(struct x11_swapchain *cha
+        chain->base.image_count > SW_DIRECT_MAX_IMAGES)
+       return;
+    VK_FROM_HANDLE(vk_device, device, chain->base.device);
+-   if (!device->enabled_extensions.EXT_queue_family_foreign ||
+-       !device->enabled_extensions.EXT_external_memory_dma_buf ||
+-       !device->enabled_extensions.KHR_external_memory_fd ||
+-       !device->enabled_extensions.EXT_image_drm_format_modifier ||
+-       !wsi->CmdBlitImage || !wsi->GetMemoryFdPropertiesKHR) {
++   const bool linear_import = device->enabled_extensions.EXT_queue_family_foreign &&
++                              device->enabled_extensions.EXT_external_memory_dma_buf &&
++                              device->enabled_extensions.KHR_external_memory_fd &&
++                              device->enabled_extensions.EXT_image_drm_format_modifier &&
++                              wsi->GetMemoryFdPropertiesKHR;
++   if (!wsi->CmdBlitImage || (!wsi->import_display_targets && !linear_import)) {
+       fprintf(stderr, "MESA: direct present off (missing Vulkan external image support): the X screen\n");
+       return;
+    }
+    if (!sw_direct_formats_supported(chain)) {
+-      fprintf(stderr, "MESA: direct present off (unsupported linear dma-buf blit): the X screen\n");
++      fprintf(stderr, "MESA: direct present off (unsupported display blit format): the X screen\n");
+       return;
+    }
+ 
+@@ -2776,9 +2817,6 @@ sw_direct_open(struct x11_swapchain *cha
+       d->chosen[i] = -1;
+    mtx_init(&d->lock, mtx_plain);
+    u_cnd_monotonic_init(&d->freed);
+-   int buffer_fds[SW_DIRECT_MAX_BUFFERS];
+-   uint32_t strides[SW_DIRECT_MAX_BUFFERS];
+-   uint32_t received = 0;
+    const char *why = NULL;
+ 
+    d->sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+@@ -2799,7 +2837,7 @@ sw_direct_open(struct x11_swapchain *cha
+       goto fail;
+    }
+    struct pd2_present_msg m;
+-   int fds[16], nfds;
++   int nfds;
+    ssize_t got = pd2_recv_packet(d->sock, &m, sizeof(m), 0, NULL, 0, &nfds);
+    if (got != (ssize_t)sizeof(m) || m.magic != PD2_PRESENT_MAGIC || m.version != PD2_PRESENT_VERSION ||
+        m.type != PD2_MSG_BUFFERS || m.index != chain->window || m.count != d->count ||
+@@ -2808,39 +2846,21 @@ sw_direct_open(struct x11_swapchain *cha
+       why = "BUFFERS";
+       goto fail;
+    }
+-   for (; received < d->count; received++) {
+-      int32_t words[1024];
+-      ssize_t n = pd2_recv_packet(d->sock, words, sizeof(words), 0, fds, 16, &nfds);
+-      /* The ints follow the header and must lie within the message. */
+-      bool ok = n >= SW_DIRECT_GB01_HEADER * 4 && words[0] == SW_DIRECT_GB01 && nfds >= 1 &&
+-                nfds == words[SW_DIRECT_GB01_NUM_FDS] &&
+-                words[SW_DIRECT_GB01_NUM_INTS] >= 0 &&
+-                words[SW_DIRECT_GB01_NUM_INTS] <= n / 4 - SW_DIRECT_GB01_HEADER &&
+-                words[SW_DIRECT_GB01_FORMAT] == PD2_PRESENT_RGBA8 &&
+-                (uint32_t)words[SW_DIRECT_GB01_WIDTH] == chain->extent.width &&
+-                (uint32_t)words[SW_DIRECT_GB01_HEIGHT] == chain->extent.height &&
+-                (uint32_t)words[SW_DIRECT_GB01_STRIDE] >= chain->extent.width &&
+-                (uint32_t)words[SW_DIRECT_GB01_STRIDE] <= SW_DIRECT_MAX_STRIDE;
+-      int data_fd = ok ? sw_direct_linear_fd(words, nfds) : -1;
+-      for (int f = 0; f < nfds; f++) {
+-         if (f != data_fd)
+-            close(fds[f]);
+-      }
+-      if (data_fd < 0) {
+-         why = ok ? "unverified or non-linear gralloc layout" : "invalid GraphicBuffer";
++   if (wsi->import_display_targets) {
++      VkResult result = wsi->import_display_targets(chain->base.device, d->sock,
++         chain->extent, sw_direct_format(chain), d->count, &chain->base.alloc, d->buffers);
++      if (result != VK_SUCCESS) {
++         fprintf(stderr, "MESA: Android display buffer import returned %d\n", (int)result);
++         why = "native buffer import";
+          goto fail;
+       }
+-      buffer_fds[received] = fds[data_fd];
+-      strides[received] = (uint32_t)words[SW_DIRECT_GB01_STRIDE];
++   } else {
++      why = sw_direct_import_linear_pool(chain, d);
++      if (why)
++         goto fail;
+    }
+    timeout.tv_sec = 0;
+    setsockopt(d->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+-   for (uint32_t b = 0; b < d->count; b++) {
+-      if (!sw_direct_import(chain, d, b, buffer_fds[b], strides[b])) {
+-         why = "the GPU refused a buffer";
+-         goto fail;
+-      }
+-   }
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       for (uint32_t b = 0; b < d->count; b++) {
+          if (!sw_direct_record(chain, d, i, b)) {
+@@ -2849,22 +2869,18 @@ sw_direct_open(struct x11_swapchain *cha
+          }
+       }
+    }
+-   for (uint32_t i = 0; i < received; i++)
+-      close(buffer_fds[i]);
+-   received = 0;
+    if (thrd_create(&d->reader, sw_direct_reader, d) != thrd_success) {
+       why = "no thread";
+       goto fail;
+    }
+    d->reader_started = true;
+    chain->direct = d;
+-   fprintf(stderr, "MESA: direct present: %ux%u, %u images into %u app buffers\n",
+-           chain->extent.width, chain->extent.height, chain->base.image_count, d->count);
++   fprintf(stderr, "MESA: direct present: %ux%u, %u images into %u app buffers (%s)\n",
++           chain->extent.width, chain->extent.height, chain->base.image_count, d->count,
++           wsi->import_display_targets ? "native hardware buffer" : "linear dma-buf");
+    return;
+ 
+ fail:
+-   for (uint32_t i = 0; i < received; i++)
+-      close(buffer_fds[i]);
+    fprintf(stderr, "MESA: direct present off (%s): the X screen\n", why);
+    sw_direct_free(chain, d);
+ }

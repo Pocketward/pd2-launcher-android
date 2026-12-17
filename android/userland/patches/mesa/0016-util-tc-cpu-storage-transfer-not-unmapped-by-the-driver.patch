@@ -1,0 +1,29 @@
+util/tc: a mapping of the CPU storage is never unmapped by the driver
+
+The client pointer subdata path (GL_MESA_map_buffer_client_pointer, used by Wine 11.21's WoW64
+OpenGL buffers) maps a buffer with PIPE_MAP_THREAD_SAFE | PIPE_MAP_SHORT_LIVED
+(tc_improve_map_buffer_flags). tc_buffer_map then returns the CPU storage in tc's own transfer
+(slab_zalloc, cpu_storage_mapped), but tc_buffer_unmap took the THREAD_SAFE branch first and
+called the driver's buffer_unmap with it. zink frees a THREAD_SAFE transfer with free(): glibc
+aborts with "free(): invalid pointer" (PD2 under Wine 11.22, the first glBufferSubData of a
+uniform buffer; GALLIUM_THREAD=0 avoids it). The CPU storage transfer now takes the CPU storage
+path, as without THREAD_SAFE.
+
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -3216,8 +3216,14 @@ tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
+ 
+    /* PIPE_MAP_THREAD_SAFE is only valid with UNSYNCHRONIZED. It can be
+     * called from any thread and bypasses all multithreaded queues.
++    *
++    * A mapping of the CPU storage is tc's own transfer, not the driver's: the
++    * client pointer subdata path maps it with THREAD_SAFE | SHORT_LIVED
++    * (tc_improve_map_buffer_flags), and the driver must never unmap it (zink
++    * frees a THREAD_SAFE transfer with free()). It goes to the CPU storage
++    * path below.
+     */
+-   if (transfer->usage & PIPE_MAP_THREAD_SAFE) {
++   if (transfer->usage & PIPE_MAP_THREAD_SAFE && !ttrans->cpu_storage_mapped) {
+       assert(transfer->usage & PIPE_MAP_UNSYNCHRONIZED);
+       assert(!(transfer->usage & (PIPE_MAP_FLUSH_EXPLICIT |
+                                   PIPE_MAP_DISCARD_RANGE)));

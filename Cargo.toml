@@ -1,0 +1,63 @@
+[package]
+name = "pd2-launcher"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+members = ["."]
+resolver = "3"
+
+[dependencies]
+command-fds = "=0.3.3"
+# The C zlib, built from libz-sys's bundled source (never the system's): the
+# installer writes the archive members it adds with zlib's own deflate, so
+# they are byte for byte what Blizzard's installer writes (src/blizzard/mpq.rs).
+flate2 = { version = "=1.1.10", default-features = false, features = ["zlib"] }
+libz-sys = { version = "=1.1.32", default-features = false, features = ["libc", "static"] }
+md-5 = "=0.10.6"
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+roxmltree = "=0.20.0"
+ring = { version = "=0.17.14", optional = true }
+rustix = { version = "=0.38.44", features = ["fs", "param", "process", "rand", "system"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+# preserve_order: a JSON object keeps the order of its keys (d2gl.json keeps
+# D2GL's own order), also in a build without the window, whose crates turn it on.
+serde_json = { version = "=1.0.151", features = ["preserve_order"] }
+sha1 = "=0.10.7"
+sha2 = "=0.10.9"
+tar = "=0.4.46"
+tokio = { version = "=1.53.1", default-features = false, features = ["macros", "rt", "sync", "time"], optional = true }
+xz2 = { version = "=0.1.7", features = ["static"] }
+zed-reqwest = { version = "=0.12.15-zed", features = ["blocking", "rustls-tls-native-roots"], default-features = false }
+zeroize = "=1.9.0"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib"], optional = true }
+
+[features]
+# A release build: without the testing additions of a dev build (prefilled
+# CD keys, Wine's longer logs; src/dev_build.rs). The build scripts turn it on
+# for PD2_RELEASE_BUILD=1.
+release-build = []
+# desktop/linux/host links the engine and supplies the native NSH window. Android
+# builds the standalone control-channel engine with --no-default-features.
+desktop-nsh = ["dep:ring", "dep:tokio", "dep:zip"]
+default = []
+
+[dev-dependencies]
+spock_trace = { version = "=0.16.0", features = ["tracing"] }
+tempfile = "=3.27.0"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+# The container script's reusing build (PD2_FAST_BUILD=1): the same code and
+# feature set as release, built without LTO and incrementally (linked with lld,
+# set up by the container script). Never used for releases.
+[profile.device]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

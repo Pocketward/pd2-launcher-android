@@ -5,7 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Something does not work? Use **Problem report** instead.
+        **Is something broken?** [Open a problem report](https://github.com/Pocketward/pd2-launcher-android/issues/new?template=bug_report.yml) so we can investigate.
+
+        In the launcher, go to **Settings → Help → Save logs** and attach the saved ZIP to your problem report. We need logs to diagnose most problems.
   - type: textarea
     id: idea
     attributes:
