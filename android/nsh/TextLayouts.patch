@@ -1,0 +1,322 @@
+--- a/crates/nsh-platform-android/java/com/longbridge/nsh/TextLayouts.java
++++ b/crates/nsh-platform-android/java/com/longbridge/nsh/TextLayouts.java
+@@ -11,7 +11,6 @@
+ import android.text.StaticLayout;
+ import android.text.TextPaint;
+ import android.text.TextUtils;
+-import android.text.style.AbsoluteSizeSpan;
+ import android.text.style.ForegroundColorSpan;
+ import android.text.style.LeadingMarginSpan;
+ import android.text.style.LineHeightSpan;
+@@ -348,6 +347,12 @@
+         final float density;
+         /** How far each paragraph's first line starts in, in pixels. */
+         final float indent;
++        /** Whether a run or the base paint adds letter spacing. */
++        final boolean tracked;
++        private final boolean useFallbackLineSpacing;
++        /** The largest negative letter spacing of any run, as positive px. */
++        private final float negativeSpacing;
++        private final boolean useTrackedIntrinsic;
+         /** The paragraph's line height in pixels (its strut's), or 0. */
+         float lineHeightPx;
+         /** Natural width (px), computed once. */
+@@ -364,8 +369,9 @@
+
+         Prepared(CharSequence text, TextPaint paint, Layout.Alignment alignment, boolean justify,
+                  boolean endAligned, int maxLines, TextUtils.TruncateAt ellipsize, float density,
+-                 float indent, TextDirectionHeuristic direction) {
++                 float indent, TextDirectionHeuristic direction, boolean useFallbackLineSpacing, boolean singleFont) {
+             this.direction = direction;
++            this.useFallbackLineSpacing = useFallbackLineSpacing;
+             this.text = text;
+             this.paint = paint;
+             this.alignment = alignment;
+@@ -375,14 +381,33 @@
+             this.ellipsize = ellipsize;
+             this.density = density;
+             this.indent = indent;
++            boolean tracked = paint.getLetterSpacing() != 0f;
++            float negative = Math.max(0f, -paint.getLetterSpacing() * paint.getTextSize());
++            if (text instanceof Spanned) {
++                Spanned spanned = (Spanned) text;
++                for (FontSpan span : spanned.getSpans(0, text.length(), FontSpan.class)) {
++                    tracked |= span.spacingPx != 0f;
++                    negative = Math.max(negative, -span.spacingPx);
++                }
++            }
++            this.tracked = tracked;
++            this.negativeSpacing = negative;
++            this.useTrackedIntrinsic = singleFont && maxLines == 1 && tracked && negative == 0f
++                    && indent == 0f && TextUtils.indexOf(text, '\t') < 0;
+         }
+
+         int desired() {
+             if (desired < 0) {
+                 float w;
+                 if (android.os.Build.VERSION.SDK_INT >= 29 && text instanceof PrecomputedText && singleParagraph()) {
+-                    // Already measured: no shaping again.
+-                    w = ((PrecomputedText) text).getWidth(0, text.length());
++                    if (useTrackedIntrinsic) {
++                        // Android passes the cached width through getDesiredWidth too.
++                        // Use the styled text alone to match Compose's intrinsic measurement
++                        // before rounding. Cached glyph advances can cross an integer pixel.
++                        w = Layout.getDesiredWidth(new SpannableString(text), paint);
++                    } else {
++                        w = ((PrecomputedText) text).getWidth(0, text.length());
++                    }
+                 } else {
+                     w = Layout.getDesiredWidth(text, paint);
+                 }
+@@ -391,19 +416,17 @@
+                 // spacing (`tracking-tight`) makes a line wider than its sum
+                 // of advances, and text laid out at that sum wraps.
+                 // The first line's margin has to fit beside the text too.
+-                desired = (int) Math.ceil(w + negativeSpacing() + (text.length() > 0 ? indent : 0));
++                desired = fittingWidth(w + (text.length() > 0 ? indent : 0));
+             }
+             return desired;
+         }
+
+-        /** The largest negative letter spacing of any run, as positive px. */
+-        private float negativeSpacing() {
+-            float most = Math.max(0, -paint.getLetterSpacing() * paint.getTextSize());
+-            if (text instanceof Spanned) {
+-                Spanned spanned = (Spanned) text;
+-                for (FontSpan f : spanned.getSpans(0, text.length(), FontSpan.class)) most = Math.max(most, -f.spacingPx);
+-            }
+-            return most;
++        private int fittingWidth(float advance) {
++            int width = (int) Math.ceil(advance + negativeSpacing);
++            // Android can wrap tracked text at its integer intrinsic width
++            // (b/173574230). Compose adds half a physical pixel after rounding;
++            // the next integer is the usable width passed to StaticLayout.
++            return tracked && advance > 0f ? width + 1 : width;
+         }
+
+         private boolean singleParagraph() {
+@@ -431,10 +454,9 @@
+         private boolean measuresLines() {
+             if (android.os.Build.VERSION.SDK_INT < 29 || !(text instanceof PrecomputedText)) return false;
+             if (justify || indent != 0 || !singleParagraph() || TextUtils.indexOf(text, '\t') >= 0) return false;
+-            if (paint.getLetterSpacing() != 0) return false;
++            if (tracked) return false;
+             Spanned spanned = (Spanned) text;
+             if (spanned.getSpans(0, text.length(), LeadingMarginSpan.class).length > 0) return false;
+-            for (FontSpan f : spanned.getSpans(0, text.length(), FontSpan.class)) if (f.spacingPx != 0) return false;
+             return true;
+         }
+
+@@ -451,7 +473,7 @@
+          * The layout of {@code source} (the text, or its spans without the
+          * measurement) at {@code widthPx}, with this text's settings.
+          */
+-        StaticLayout build(CharSequence source, int widthPx) {
++        synchronized StaticLayout build(CharSequence source, int widthPx) {
+             StaticLayout l = buildOnce(source, widthPx, widthPx);
+             if (maxLines <= 0 || ellipsize != TextUtils.TruncateAt.END) return l;
+             // StaticLayout ends an ellipsized line wherever its measurement
+@@ -510,6 +532,9 @@
+                 b.setUseBoundsForWidth(false);
+                 b.setShiftDrawingOffsetForStartOverhang(false);
+             }
++            if (android.os.Build.VERSION.SDK_INT >= 28) {
++                b.setUseLineSpacingFromFallbacks(useFallbackLineSpacing);
++            }
+             if (justify) b.setJustificationMode(LineBreaker.JUSTIFICATION_MODE_INTER_WORD);
+             if (maxLines > 0) {
+                 b.setMaxLines(maxLines);
+@@ -605,13 +630,22 @@
+             paint.setShadowLayer(Math.max(0.01f, shadowRadius * density), shadowDx * density, shadowDy * density, shadowColor);
+         }
+         int spans = ints.length / SPAN_INTS;
++        float strutHeight = strutLineHeight * density;
++        float strutPx = strutSize * density;
++        Typeface strutFace = strutHeight > 0 && !text.isEmpty()
++                ? typeface(strutFamily, strutWeight, strutItalic) : null;
++        boolean singleFont = !text.isEmpty() && attachments.length == 0
++                && spans == 1 && ints[0] == 0 && ints[1] == text.length();
++        boolean fallbackEdges = false;
++        boolean useFallbackLineSpacing = false;
+         // The span background being extended over neighboring runs.
+         Background background = null;
+         int backgroundStart = 0, backgroundEnd = 0;
+         android.graphics.Paint.FontMetrics metrics = new android.graphics.Paint.FontMetrics();
+         TextPaint measure = new TextPaint();
+         // Each run's range and pixel size, for `Strut`.
+-        int[] runStarts = new int[spans], runEnds = new int[spans], runSizes = new int[spans];
++        int[] runStarts = new int[spans], runEnds = new int[spans];
++        float[] runSizes = new float[spans];
+         int runs = 0;
+         for (int i = 0; i < spans; i++) {
+             int o = i * SPAN_INTS;
+@@ -631,15 +665,24 @@
+                 paint.setTextSize(size);
+                 paint.setTypeface(typeface);
+                 paint.setFontFeatureSettings(features);
++
++                // The simple strut can use the first visible line's fallback metrics.
++                // Clipped layouts and synthetic terminal blank lines have their own edges.
++                fallbackEdges = android.os.Build.VERSION.SDK_INT >= 28 && singleFont && strutFace != null
++                        && strutFace.equals(typeface)
++                        && size == strutPx && !text.endsWith("\n")
++                        && (maxLines <= 0 || ellipsize == 0);
++                useFallbackLineSpacing = singleFont && (fallbackEdges || (strutFace == null && lineHeight <= 0));
+             }
+             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
+-            s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
+             s.setSpan(new ForegroundColorSpan(color), start, end, f);
+-            s.setSpan(new FontSpan(typeface, spacing, features), start, end, f);
+-            if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
++            s.setSpan(new FontSpan(typeface, size, spacing, features), start, end, f);
++            if (lineHeight > 0 && !fallbackEdges) {
++                s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
++            }
+             runStarts[runs] = start;
+             runEnds[runs] = end;
+-            runSizes[runs] = Math.round(size);
++            runSizes[runs] = size;
+             runs++;
+             // StaticLayout does not draw decorations of precomputed text:
+             // TextBox draws these.
+@@ -667,14 +710,13 @@
+             }
+         }
+         if (background != null) s.setSpan(background, backgroundStart, backgroundEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+-        float strutHeight = strutLineHeight * density;
+-        if (strutHeight > 0 && text.length() > 0) {
++        if (strutFace != null) {
+             // After the runs' line heights: it chooses last.
+-            int strutPx = Math.round(strutSize * density);
+-            measure.setTypeface(typeface(strutFamily, strutWeight, strutItalic));
++            measure.setTypeface(strutFace);
+             measure.setTextSize(strutPx);
+             Paint.FontMetricsInt font = measure.getFontMetricsInt();
+-            s.setSpan(new Strut(font.ascent, font.descent, strutHeight, strutPx, runs, runStarts, runEnds, runSizes),
++            s.setSpan(new Strut(font.ascent, font.descent, strutHeight, strutPx, runs,
++                    runStarts, runEnds, runSizes, fallbackEdges),
+                     0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+         }
+         // Attachments (offset, width, height in dp, vertical alignment, how
+@@ -758,7 +800,7 @@
+             measured = PrecomputedText.create(s, params);
+         }
+         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
+-                truncate, density, Math.max(0.0f, indent) * density, direction);
++                truncate, density, Math.max(0.0f, indent) * density, direction, useFallbackLineSpacing, singleFont);
+         if (owner != null) owner.prepared = prepared;
+         if (text.length() > 0) prepared.lineHeightPx = Math.max(0, strutLineHeight * density);
+         return prepared;
+@@ -782,7 +824,8 @@
+     /** Size in dp, packed as two float bit patterns (width high). */
+     static long measure(Object prepared, float maxWidthDp) {
+         Prepared p = (Prepared) prepared;
+-        int width = p.desired();
++        int natural = p.desired();
++        int width = natural;
+         if (!Float.isNaN(maxWidthDp)) {
+             // Text that fits lays out as at its natural width: same layout.
+             width = Math.min(width, toPixels(maxWidthDp, p.density, false));
+@@ -792,12 +835,15 @@
+         // here (the view clips the rest).
+         int lines = layout.getLineCount();
+         if (p.maxLines > 0) lines = Math.min(lines, p.maxLines);
+-        float max = 0;
+-        for (int i = 0; i < lines; i++) max = Math.max(max, p.lineWidth(layout, i));
+-        // The negative letter spacing `desired()` adds back is not in the
+-        // lines' widths: without it the box is too narrow for the line, and
+-        // the final layout breaks it.
+-        float w = (float) Math.ceil(Math.min(max + p.negativeSpacing(), width)) / p.density;
++        int fitting = width;
++        if (!p.tracked || width != natural) {
++            float max = 0;
++            for (int i = 0; i < lines; i++) max = Math.max(max, p.lineWidth(layout, i));
++            fitting = Math.min(p.fittingWidth(max), width);
++        }
++        // A tracked text measured at its natural width already fits. Keep the
++        // guarded bounds so final layout cannot select the narrower width.
++        float w = fitting / p.density;
+         int top = layout.getLineTop(lines);
+         // Lines all on the line height's grid (`linePixels`): the exact
+         // height, as a view of `lines` times the line height, which the
+@@ -1354,17 +1400,19 @@
+
+     private static final class FontSpan extends MetricAffectingSpan {
+         private final Typeface typeface;
+-        private final float spacingPx;
++        private final float sizePx, spacingPx;
+         private final String features;
+
+-        FontSpan(Typeface typeface, float spacingPx, String features) {
++        FontSpan(Typeface typeface, float sizePx, float spacingPx, String features) {
+             this.typeface = typeface;
++            this.sizePx = sizePx;
+             this.spacingPx = spacingPx;
+             this.features = features;
+         }
+
+         private void apply(TextPaint paint) {
+             paint.setTypeface(typeface);
++            paint.setTextSize(sizePx);
+             paint.setLetterSpacing(letterSpacing(spacingPx, paint.getTextSize()));
+             paint.setFontFeatureSettings(features);
+         }
+@@ -1400,12 +1448,16 @@
+      * run or an attachment keeps its runs' {@link ExactLineHeight}s.
+      */
+     static final class Strut implements LineHeightSpan {
+-        private final int fontAscent, fontDescent, sizePx, runs;
+-        private final float lineHeightPx;
+-        private final int[] starts, ends, sizes;
++        private final int fontAscent, fontDescent, runs;
++        private final float sizePx, lineHeightPx;
++        private final int[] starts, ends;
++        private final float[] sizes;
++        private final boolean fallbackEdges;
++        // StaticLayout calls the span in line order under Prepared.build.
++        private int firstFallbackTop, firstFallbackBottom;
+
+-        Strut(int fontAscent, int fontDescent, float lineHeightPx, int sizePx, int runs, int[] starts, int[] ends,
+-              int[] sizes) {
++        Strut(int fontAscent, int fontDescent, float lineHeightPx, float sizePx, int runs, int[] starts, int[] ends,
++              float[] sizes, boolean fallbackEdges) {
+             this.fontAscent = fontAscent;
+             this.fontDescent = fontDescent;
+             this.lineHeightPx = lineHeightPx;
+@@ -1414,6 +1466,7 @@
+             this.starts = starts;
+             this.ends = ends;
+             this.sizes = sizes;
++            this.fallbackEdges = fallbackEdges;
+         }
+
+         @Override
+@@ -1431,11 +1484,25 @@
+             for (int i = lo; i < runs && starts[i] < end; i++) {
+                 if (sizes[i] > sizePx) return;
+             }
+-            int extra = linePixels(lineHeightPx, v) - (fontDescent - fontAscent);
++            int edgeTop = 0;
++            int edgeBottom = 0;
++            int gridTop = v;
++            if (fallbackEdges) {
++                if (start == 0) {
++                    // Match the first line's font metrics at both paragraph edges.
++                    firstFallbackTop = Math.max(0, fontAscent - fm.ascent);
++                    firstFallbackBottom = Math.max(0, fm.descent - fontDescent);
++                    edgeTop = firstFallbackTop;
++                } else {
++                    gridTop -= firstFallbackTop;
++                }
++                if (end == text.length()) edgeBottom = firstFallbackBottom;
++            }
++            int extra = linePixels(lineHeightPx, gridTop) - (fontDescent - fontAscent);
+             int top = extra / 2;
+-            fm.ascent = fontAscent - top;
++            fm.ascent = fontAscent - top - edgeTop;
+             fm.top = fm.ascent;
+-            fm.descent = fontDescent + extra - top;
++            fm.descent = fontDescent + extra - top + edgeBottom;
+             fm.bottom = fm.descent;
+         }
+     }

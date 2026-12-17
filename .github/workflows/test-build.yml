@@ -6,7 +6,8 @@
 # artifact of the run, for 7 days. Reading the artifact needs a GitHub login.
 #
 # To start it, push a branch test/<label> or test/<label>-<words> that starts from the base's
-# commit (the label is digits, the issue's number: test/13-taskset gives "0.3.8 (test 13)"; 0.3.8 is the first Stable that can show it).
+# commit. The label is <issue>v<N>, the issue's number and the number of its test build:
+# test/13v2-taskset gives "0.3.8 (test 13v2)"; 0.3.8 is the first Stable that can show it.
 # The branch carries this file. The apk job then waits for the owner's approval (environment
 # test-build), and only that job reads the release key.
 #
@@ -27,6 +28,10 @@ permissions:
 concurrency:
   group: test-build-${{ github.ref }}
   cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: android
 
 jobs:
   # The test's label and base release.
@@ -54,8 +59,8 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ $BRANCH =~ ^test/([0-9]{1,8})(-[0-9A-Za-z-]+)?$ ]] ||
-            { echo "::error::the branch $BRANCH is not test/<label> or test/<label>-<words> (the label is the issue's number)"; exit 1; }
+          [[ $BRANCH =~ ^test/([1-9][0-9]{0,7}v[1-9][0-9]{0,2})(-[0-9A-Za-z-]+)?$ ]] ||
+            { echo "::error::the branch $BRANCH is not test/<label> or test/<label>-<words> (the label is <issue>v<N>: 37v2 is the second build for issue 37)"; exit 1; }
           label=${BASH_REMATCH[1]}
           base=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft | not)] | max_by(.published_at) | .tag_name')
           version=$(sed -n 's/^ *versionName = "\([^"]*\)"$/\1/p' app/build.gradle.kts)
@@ -129,7 +134,8 @@ jobs:
           path: |
             ~/.cache/pd2-android/gradle/caches
             ~/.cache/pd2-android/gradle/wrapper
-          key: gradle-release-${{ hashFiles('gradle/verification-metadata.xml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'build.gradle.kts', 'settings.gradle.kts') }}
+            ~/.cache/pd2-android/gradle/native-shell
+          key: gradle-release-${{ hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', 'android/build.gradle.kts', 'android/settings.gradle.kts', 'android/nsh/prepare-aar.sh', 'shared/nsh/build-ui.sh') }}
           restore-keys: gradle-release-
 
       - name: Write the release key
@@ -207,6 +213,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.apk.outputs.name }}
-          path: test-build/
+          path: android/test-build/
           if-no-files-found: error
           retention-days: 7

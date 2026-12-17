@@ -1,0 +1,44 @@
+Subject: [PATCH] venus-protocol: return VkBindMemoryStatus on negotiated binds
+
+The v1.1.3 normal bind reply carries only the aggregate VkResult. On an
+explicit VK_COMMAND_BIND_STATUS_REPLY_BIT_PD2 request, append one VkResult
+per bind entry in input order, in the same command reply. Android vtest
+advertises this through parameter 66. Ordinary replies retain their layout.
+
+---
+--- a/subprojects/venus-protocol-1.1.3/templates/renderer_commands.h
++++ b/subprojects/venus-protocol-1.1.3/templates/renderer_commands.h
+@@ -68,6 +68,22 @@
+ %   else:
+         if (vn_cs_encoder_acquire(ctx->encoder)) {
+             vn_encode_${ty.name}_reply(ctx->encoder, &args);
++%     if ty.name in ('vkBindBufferMemory2', 'vkBindImageMemory2'):
++            if (flags & VK_COMMAND_BIND_STATUS_REPLY_BIT_PD2) {
++                for (uint32_t i = 0; i < args.bindInfoCount; i++) {
++                    VkResult result = args.${ty.ret.name};
++                    for (const VkBaseInStructure *p = args.pBindInfos[i].pNext; p; p = p->pNext) {
++                        if (p->sType == VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS) {
++                            const VkBindMemoryStatus *status = (const VkBindMemoryStatus *)p;
++                            if (status->pResult)
++                                result = *status->pResult;
++                            break;
++                        }
++                    }
++                    vn_encode_VkResult(ctx->encoder, &result);
++                }
++            }
++%     endif
+             vn_cs_encoder_release(ctx->encoder);
+         }
+ %   endif
+--- a/subprojects/venus-protocol-1.1.3/xmls/VK_EXT_command_serialization.xml
++++ b/subprojects/venus-protocol-1.1.3/xmls/VK_EXT_command_serialization.xml
+@@ -572,6 +572,8 @@
+ 
+     <enums name="VkCommandFlagBitsEXT" type="bitmask">
+         <enum bitpos="0"    name="VK_COMMAND_GENERATE_REPLY_BIT_EXT"/>
++        <!-- Negotiated by Android vtest's VCMD_PARAM_PD2_EXTERNAL_MEMORY. -->
++        <enum bitpos="1"    name="VK_COMMAND_BIND_STATUS_REPLY_BIT_PD2"/>
+     </enums>
+ 
+     <extensions>

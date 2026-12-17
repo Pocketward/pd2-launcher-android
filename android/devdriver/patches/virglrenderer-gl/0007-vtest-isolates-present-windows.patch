@@ -1,0 +1,535 @@
+Subject: [PATCH] vtest: isolate direct buffer pools by window and extent
+
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -97,7 +97,7 @@
+ /* PD2 Launcher: the server copies a front buffer into the app's buffers (vtest_app_present.c);
+  * GET_PARAM VCMD_PARAM_PD2_APP_PRESENT says whether it can (an old server answers "not valid").
+  * 64 is the Venus server's VCMD_PD2_RESOURCE_IMPORT_FD (virglrenderer/0004). */
+-#define VCMD_PD2_APP_PRESENT 65
++#define VCMD_PD2_APP_PRESENT 67
+ 
+ #define VCMD_RES_CREATE_SIZE 10
+ #define VCMD_RES_CREATE_RES_HANDLE 0 /* must be 0 since protocol version 3 */
+@@ -168,7 +168,7 @@
+ enum vcmd_param  {
+    VCMD_PARAM_MAX_TIMELINE_COUNT = 1,
+    VCMD_PARAM_HAS_TIMELINE_SYNCOBJ = 2,
+-   VCMD_PARAM_PD2_APP_PRESENT = 65,
++   VCMD_PARAM_PD2_APP_PRESENT = 67,
+ };
+ #define VCMD_GET_PARAM_SIZE 1
+ #define VCMD_GET_PARAM_PARAM 0
+@@ -355,11 +355,13 @@
+ #define VCMD_RESOURCE_EXPORT_FD_RES_HANDLE 0
+ /* rsp fd */
+ 
+-/* VCMD_PD2_APP_PRESENT: the resource and flags; the answer is one word */
+-#define VCMD_PD2_APP_PRESENT_SIZE 2
++/* VCMD_PD2_APP_PRESENT: the resource, X window and flags; the answer is one word */
++#define VCMD_PD2_APP_PRESENT_SIZE 3
+ #define VCMD_PD2_APP_PRESENT_RES_HANDLE 0
+-#define VCMD_PD2_APP_PRESENT_FLAGS 1
++#define VCMD_PD2_APP_PRESENT_WINDOW 1
++#define VCMD_PD2_APP_PRESENT_FLAGS 2
+ #define VCMD_PD2_APP_PRESENT_WANTED (1u << 0) /* the app shows its buffers now, not the X screen */
++#define VCMD_PD2_APP_PRESENT_WITHDRAW (1u << 1) /* drawable needs its X pixels */
+ #define VCMD_PD2_APP_PRESENT_SHOWN 0 /* the frame went to the app */
+ #define VCMD_PD2_APP_PRESENT_COPY 1  /* not this frame: the client copies it */
+ #define VCMD_PD2_APP_PRESENT_OFF 2   /* never again: the client copies every frame */
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -116,7 +116,7 @@
+ /* PD2 Launcher (vtest_app_present.c) */
+ int vtest_pd2_app_present(uint32_t length_dw);
+ bool vtest_app_present_available(void);
+-int vtest_app_present(uint32_t res_id, uint32_t flags, int ctx_id);
++int vtest_app_present(uint32_t res_id, uint32_t window, uint32_t flags, int ctx_id);
+ 
+ void vtest_set_max_length(uint32_t length);
+ 
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -3085,8 +3085,8 @@
+ #ifdef __ANDROID__
+    struct vtest_resource *res = util_hash_table_get(ctx->resource_table,
+                                                     intptr_to_pointer(buf[VCMD_PD2_APP_PRESENT_RES_HANDLE]));
+-   int result = res ? vtest_app_present(res->res_id, buf[VCMD_PD2_APP_PRESENT_FLAGS], ctx->ctx_id)
+-                    : VCMD_PD2_APP_PRESENT_COPY;
++   int result = vtest_app_present(res ? res->res_id : 0, buf[VCMD_PD2_APP_PRESENT_WINDOW],
++                                  buf[VCMD_PD2_APP_PRESENT_FLAGS], ctx->ctx_id);
+    if (result < 0)
+       return result;
+    resp_buf[VTEST_CMD_DATA_START] = (uint32_t)result;
+--- a/vtest/vtest_app_present.c
++++ b/vtest/vtest_app_present.c
+@@ -60,30 +60,76 @@
+ #define P2_MODE_FIFO_PLUS_1 3
+ #define P2_STATS_NS 5000000000LL
+ 
++/* The app can observe the displayed window and one candidate at the same time.
++ * Keep their fds, imported images and retirement fences separate, even on resize. */
++struct p2_pool {
++   uint32_t window, width, height;
++   int sock;
++   AHardwareBuffer *ahb[P2_COUNT];
++   EGLImageKHR image[P2_COUNT];
++   GLuint tex[P2_COUNT], fbo[P2_COUNT];
++   bool held[P2_COUNT];
++   int fence[P2_COUNT];
++   bool checked, blocked;
++   EGLSyncKHR last_blit;
++};
++
++#define P2_EMPTY_POOL { .sock = -1, .fence = { -1, -1, -1, -1 } }
+ static struct {
+    bool off;
+    EGLDisplay dpy;
+    EGLContext ctx;
+    bool wait_sync;
+    GLuint read_fbo;
+-   int sock;
+-   uint32_t width, height;
+-   AHardwareBuffer *ahb[P2_COUNT];
+-   EGLImageKHR image[P2_COUNT];
+-   GLuint tex[P2_COUNT], fbo[P2_COUNT];
+-   bool held[P2_COUNT];
+-   int fence[P2_COUNT]; /* the release fence a write into the buffer waits for, or -1 */
+-   bool checked;        /* the first blit's GL errors were read */
+-   EGLSyncKHR last_blit; /* covers every blit using the current set of buffers */
+-   /* The app closed the connection (another client took its place): no new one for frames of
+-    * this size, as a Vulkan swapchain the app replaced stays on the X screen. */
+-   uint32_t dropped_width, dropped_height;
++   struct p2_pool pools[2], *primary;
+    int64_t stats_ns;
+    uint32_t shown, copied;
+-} p2 = {
+-   .sock = -1,
+-   .fence = { -1, -1, -1, -1 },
+-};
++} p2 = { .pools = { P2_EMPTY_POOL, P2_EMPTY_POOL } };
++
++static void p2_close_socket(struct p2_pool *pool)
++{
++   if (pool->sock >= 0) {
++      close(pool->sock);
++      pool->sock = -1;
++   }
++}
++
++/* Closing the session reveals X immediately. EGL storage stays owned until the
++ * last submitted blit is drained in the presentation context. */
++static void p2_withdraw(uint32_t window)
++{
++   for (unsigned i = 0; i < 2; ++i) {
++      if (p2.pools[i].window == window)
++         p2_close_socket(&p2.pools[i]);
++   }
++}
++
++static bool p2_peer_closed(const struct p2_pool *pool)
++{
++   struct pollfd fd = { pool->sock, 0, 0 };
++   return poll(&fd, 1, 0) > 0 && (fd.revents & (POLLERR | POLLHUP | POLLNVAL));
++}
++
++static struct p2_pool *p2_window_pool(uint32_t window, uint32_t width, uint32_t height)
++{
++   /* The first connection is primary. The app closes it when it actually
++    * promotes a candidate; a successfully sent frame can still be rejected. */
++   if (!p2.primary || p2.primary->sock < 0 || p2_peer_closed(p2.primary)) {
++      p2.primary = NULL;
++      for (unsigned i = 0; i < 2; ++i) {
++         if (p2.pools[i].sock >= 0 && !p2_peer_closed(&p2.pools[i])) {
++            p2.primary = &p2.pools[i];
++            break;
++         }
++      }
++   }
++   for (unsigned i = 0; i < 2; ++i) {
++      struct p2_pool *pool = &p2.pools[i];
++      if (pool->window == window && pool->width == width && pool->height == height)
++         return pool;
++   }
++   return p2.primary == &p2.pools[0] ? &p2.pools[1] : &p2.pools[0];
++}
+ 
+ static int64_t p2_now(void)
+ {
+@@ -108,10 +154,8 @@
+    if (!p2.off)
+       fprintf(stderr, "vtest: app present off (%s)\n", why);
+    p2.off = true;
+-   if (p2.sock >= 0) {
+-      close(p2.sock);
+-      p2.sock = -1;
+-   }
++   for (unsigned i = 0; i < 2; ++i)
++      p2_close_socket(&p2.pools[i]);
+    return VCMD_PD2_APP_PRESENT_OFF;
+ }
+ 
+@@ -127,38 +171,35 @@
+ }
+ 
+ /* Under our context. On a failed drain keep this one set until the client exits. */
+-static bool p2_disconnect(void)
+-{
+-   if (p2.sock >= 0) {
+-      close(p2.sock);
+-      p2.sock = -1;
+-   }
+-   if (p2.last_blit != EGL_NO_SYNC_KHR) {
+-      if (!p2_finished(p2.last_blit)) {
++static bool p2_disconnect(struct p2_pool *pool)
++{
++   p2_close_socket(pool);
++   if (pool->last_blit != EGL_NO_SYNC_KHR) {
++      if (!p2_finished(pool->last_blit)) {
+          p2_off("the last blit did not complete");
+          return false;
+       }
+-      eglDestroySyncKHR(p2.dpy, p2.last_blit);
+-      p2.last_blit = EGL_NO_SYNC_KHR;
++      eglDestroySyncKHR(p2.dpy, pool->last_blit);
++      pool->last_blit = EGL_NO_SYNC_KHR;
+    }
+    for (int b = 0; b < P2_COUNT; b++) {
+-      if (p2.fbo[b])
+-         glDeleteFramebuffers(1, &p2.fbo[b]);
+-      if (p2.tex[b])
+-         glDeleteTextures(1, &p2.tex[b]);
+-      if (p2.image[b] != EGL_NO_IMAGE_KHR)
+-         eglDestroyImageKHR(p2.dpy, p2.image[b]);
+-      if (p2.ahb[b] != NULL)
+-         AHardwareBuffer_release(p2.ahb[b]);
+-      if (p2.fence[b] >= 0)
+-         close(p2.fence[b]);
+-      p2.fbo[b] = p2.tex[b] = 0;
+-      p2.image[b] = EGL_NO_IMAGE_KHR;
+-      p2.ahb[b] = NULL;
+-      p2.fence[b] = -1;
+-      p2.held[b] = false;
+-   }
+-   p2.width = p2.height = 0;
++      if (pool->fbo[b])
++         glDeleteFramebuffers(1, &pool->fbo[b]);
++      if (pool->tex[b])
++         glDeleteTextures(1, &pool->tex[b]);
++      if (pool->image[b] != EGL_NO_IMAGE_KHR)
++         eglDestroyImageKHR(p2.dpy, pool->image[b]);
++      if (pool->ahb[b] != NULL)
++         AHardwareBuffer_release(pool->ahb[b]);
++      if (pool->fence[b] >= 0)
++         close(pool->fence[b]);
++      pool->fbo[b] = pool->tex[b] = 0;
++      pool->image[b] = EGL_NO_IMAGE_KHR;
++      pool->ahb[b] = NULL;
++      pool->fence[b] = -1;
++      pool->held[b] = false;
++   }
++   pool->checked = false;
+    return true;
+ }
+ 
+@@ -194,9 +235,9 @@
+    return NULL;
+ }
+ 
+-static bool p2_send(uint32_t type, uint32_t index, uint32_t count, int fd)
+-{
+-   struct pd2_present_msg m = { PD2_PRESENT_MAGIC, PD2_PRESENT_VERSION, type, index, p2.width, p2.height, count, 0 };
++static bool p2_send(struct p2_pool *pool, uint32_t type, uint32_t index, uint32_t count, int fd)
++{
++   struct pd2_present_msg m = { PD2_PRESENT_MAGIC, PD2_PRESENT_VERSION, type, index, pool->width, pool->height, count, 0 };
+    struct iovec iov = { &m, sizeof(m) };
+    union {
+       char buf[CMSG_SPACE(sizeof(int))];
+@@ -214,56 +255,55 @@
+    }
+    ssize_t n;
+    do {
+-      n = sendmsg(p2.sock, &msg, MSG_NOSIGNAL);
++      n = sendmsg(pool->sock, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof(m);
+ }
+ 
+ /* Under our context: connects to the app and imports its [width] x [height] buffers. NULL, or why
+  * not (the connection gone again). */
+-static const char *p2_connect(uint32_t width, uint32_t height)
+-{
++static const char *p2_connect(struct p2_pool *pool)
++{
++   uint32_t width = pool->width, height = pool->height;
+    const char *path = getenv("PD2_PRESENT_SOCKET");
+-   p2.sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++   pool->sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    /* The app answers at once or not at all. */
+    struct timeval timeout = { .tv_sec = 1 };
+-   if (p2.sock >= 0) {
+-      setsockopt(p2.sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+-      setsockopt(p2.sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+-   }
+-   if (p2.sock < 0 || connect(p2.sock, (struct sockaddr *)&addr, sizeof(addr)) != 0)
++   if (pool->sock >= 0) {
++      setsockopt(pool->sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
++      setsockopt(pool->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++   }
++   if (pool->sock < 0 || connect(pool->sock, (struct sockaddr *)&addr, sizeof(addr)) != 0)
+       return "no app on the socket";
+-   p2.width = width;
+-   p2.height = height;
+-   if (!p2_send(PD2_MSG_HELLO, 0, P2_COUNT, -1))
++   if (!p2_send(pool, PD2_MSG_HELLO, pool->window, P2_COUNT, -1))
+       return "HELLO";
+    struct pd2_present_msg m;
+    int nfds;
+-   ssize_t n = pd2_recv_packet(p2.sock, &m, sizeof(m), 0, NULL, 0, &nfds);
++   ssize_t n = pd2_recv_packet(pool->sock, &m, sizeof(m), 0, NULL, 0, &nfds);
+    if (n != (ssize_t)sizeof(m) || m.magic != PD2_PRESENT_MAGIC || m.version != PD2_PRESENT_VERSION || m.type != PD2_MSG_BUFFERS ||
+-       m.count != P2_COUNT || m.width != width || m.height != height || m.format != PD2_PRESENT_RGBA8)
++       m.index != pool->window || m.count != P2_COUNT || m.width != width || m.height != height || m.format != PD2_PRESENT_RGBA8)
+       return "BUFFERS";
+    for (int b = 0; b < P2_COUNT; b++) {
+-      if (AHardwareBuffer_recvHandleFromUnixSocket(p2.sock, &p2.ahb[b]) != 0)
++      if (AHardwareBuffer_recvHandleFromUnixSocket(pool->sock, &pool->ahb[b]) != 0)
+          return "a buffer";
+       AHardwareBuffer_Desc desc;
+-      AHardwareBuffer_describe(p2.ahb[b], &desc);
++      AHardwareBuffer_describe(pool->ahb[b], &desc);
+       if (desc.width != width || desc.height != height || desc.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM)
+          return "a buffer of another size or format";
+-      EGLClientBuffer client = eglGetNativeClientBufferANDROID(p2.ahb[b]);
++      EGLClientBuffer client = eglGetNativeClientBufferANDROID(pool->ahb[b]);
+       static const EGLint image_attribs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+-      p2.image[b] = client == NULL ? EGL_NO_IMAGE_KHR
++      pool->image[b] = client == NULL ? EGL_NO_IMAGE_KHR
+                                    : eglCreateImageKHR(p2.dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client, image_attribs);
+-      if (p2.image[b] == EGL_NO_IMAGE_KHR)
++      if (pool->image[b] == EGL_NO_IMAGE_KHR)
+          return "an EGLImage of a buffer";
+-      glGenTextures(1, &p2.tex[b]);
+-      glBindTexture(GL_TEXTURE_2D, p2.tex[b]);
+-      glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)p2.image[b]);
+-      glGenFramebuffers(1, &p2.fbo[b]);
+-      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, p2.fbo[b]);
+-      glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p2.tex[b], 0);
++      glGenTextures(1, &pool->tex[b]);
++      glBindTexture(GL_TEXTURE_2D, pool->tex[b]);
++      glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)pool->image[b]);
++      glGenFramebuffers(1, &pool->fbo[b]);
++      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, pool->fbo[b]);
++      glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pool->tex[b], 0);
+       if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+          return "a framebuffer on a buffer";
+    }
+@@ -272,33 +312,33 @@
+    if (glGetError() != GL_NO_ERROR)
+       return "a GL error on the buffers";
+    timeout.tv_sec = 0;
+-   setsockopt(p2.sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++   setsockopt(pool->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    AHardwareBuffer_Desc desc;
+-   AHardwareBuffer_describe(p2.ahb[0], &desc);
++   AHardwareBuffer_describe(pool->ahb[0], &desc);
+    fprintf(stderr, "vtest: app present: %ux%u into %d app buffers (stride %u)\n", width, height, P2_COUNT, desc.stride);
+    return NULL;
+ }
+ 
+ static bool p2_held(void *data, uint32_t b)
+ {
+-   (void)data;
+-   return p2.held[b];
++   struct p2_pool *pool = data;
++   return pool->held[b];
+ }
+ 
+ static void p2_release(void *data, uint32_t b)
+ {
+-   (void)data;
+-   p2.held[b] = false;
+-}
+-
+-static int p2_acquire(void)
++   struct p2_pool *pool = data;
++   pool->held[b] = false;
++}
++
++static int p2_acquire(struct p2_pool *pool)
+ {
+    static const struct pd2_release_ops ops = { p2_held, p2_release };
+    const int64_t deadline = p2_now() + PD2_PRESENT_WAIT_NS;
+    for (;;) {
+       int first = -1;
+       for (int b = 0; b < P2_COUNT; b++) {
+-         if (!p2.held[b]) {
++         if (!pool->held[b]) {
+             first = b;
+             break;
+          }
+@@ -307,7 +347,7 @@
+       if (left <= 0)
+          return -1;
+       int timeout = first < 0 ? (int)((left + 999999) / 1000000) : 0;
+-      int progress = pd2_wait_releases(p2.sock, P2_COUNT, p2.fence, timeout, &ops, NULL);
++      int progress = pd2_wait_releases(pool->sock, P2_COUNT, pool->fence, timeout, &ops, pool);
+       if (progress < 0)
+          return -1;
+       if (first >= 0)
+@@ -337,14 +377,13 @@
+ 
+ /* Under our context: the frame (vrend's texture [tex], [width] x [height]) into a free buffer and
+  * to the app. */
+-static int p2_present(GLuint tex, uint32_t width, uint32_t height)
+-{
+-   int b = p2_acquire();
++static int p2_present(struct p2_pool *pool, GLuint tex, uint32_t width, uint32_t height)
++{
++   int b = p2_acquire(pool);
+    if (b < 0) {
+-      p2.dropped_width = width;
+-      p2.dropped_height = height;
+-      fprintf(stderr, "vtest: app present: no released buffer; copying frames of this size\n");
+-      return p2_disconnect() ? VCMD_PD2_APP_PRESENT_COPY : -1;
++      pool->blocked = true;
++      fprintf(stderr, "vtest: app present: no released buffer; this window uses X\n");
++      return p2_disconnect(pool) ? VCMD_PD2_APP_PRESENT_COPY : -1;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, p2.read_fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+@@ -353,7 +392,7 @@
+       glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+       return p2_off("the frame's texture cannot be read");
+    }
+-   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, p2.fbo[b]);
++   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, pool->fbo[b]);
+    glBlitFramebuffer(0, 0, (GLint)width, (GLint)height, 0, 0, (GLint)width, (GLint)height, GL_COLOR_BUFFER_BIT,
+                      GL_NEAREST);
+    /* The texture is vrend's: no attachment keeps it after vrend deletes it. */
+@@ -367,15 +406,15 @@
+    if (!native)
+       marker = eglCreateSyncKHR(p2.dpy, EGL_SYNC_FENCE_KHR, NULL);
+    glFlush();
+-   if (p2.last_blit != EGL_NO_SYNC_KHR)
+-      eglDestroySyncKHR(p2.dpy, p2.last_blit);
+-   p2.last_blit = marker;
++   if (pool->last_blit != EGL_NO_SYNC_KHR)
++      eglDestroySyncKHR(p2.dpy, pool->last_blit);
++   pool->last_blit = marker;
+    if (marker == EGL_NO_SYNC_KHR) {
+       p2_off("cannot fence the submitted blit");
+       return -1;
+    }
+-   if (!p2.checked) {
+-      p2.checked = true;
++   if (!pool->checked) {
++      pool->checked = true;
+       GLenum error = glGetError();
+       if (error != GL_NO_ERROR) {
+          fprintf(stderr, "vtest: app present: GL error 0x%x on the first blit\n", error);
+@@ -387,48 +426,64 @@
+       p2_off("cannot pass or complete the blit fence");
+       return -1;
+    }
+-   bool sent = p2_send(PD2_MSG_PRESENT, (uint32_t)b, P2_MODE_FIFO_PLUS_1, fd);
++   bool sent = p2_send(pool, PD2_MSG_PRESENT, (uint32_t)b, P2_MODE_FIFO_PLUS_1, fd);
+    if (fd >= 0)
+       close(fd);
+    if (!sent)
+-      return p2_disconnect() ? VCMD_PD2_APP_PRESENT_COPY : -1;
+-   p2.held[b] = true;
++      return p2_disconnect(pool) ? VCMD_PD2_APP_PRESENT_COPY : -1;
++   pool->held[b] = true;
+    return VCMD_PD2_APP_PRESENT_SHOWN;
+ }
+ 
+ /* Under the presentation context, including resize and first use. */
+-static int p2_frame(const struct virgl_renderer_resource_info *info, bool connected, bool wanted)
++static int p2_frame(struct p2_pool *pool, const struct virgl_renderer_resource_info *info,
++                    uint32_t window, bool connected)
+ {
+    if (!p2.read_fbo)
+       glGenFramebuffers(1, &p2.read_fbo);
+-   if (!connected) {
+-      if (!p2_disconnect())
++   if (connected)
++      return p2_present(pool, info->tex_id, info->width, info->height);
++
++   if (!p2_disconnect(pool))
++      return -1;
++   pool->window = window;
++   pool->width = info->width;
++   pool->height = info->height;
++   pool->blocked = false;
++   const char *why = p2_connect(pool);
++   if (why != NULL) {
++      fprintf(stderr, "vtest: window 0x%x uses X (%s)\n", window, why);
++      pool->blocked = true;
++      if (!p2_disconnect(pool))
+          return -1;
+-      const char *why = p2_connect(info->width, info->height);
+-      if (why != NULL)
+-         return p2_off(why);
+-   }
+-   return wanted ? p2_present(info->tex_id, info->width, info->height) : VCMD_PD2_APP_PRESENT_COPY;
+-}
+-
+-int vtest_app_present(uint32_t res_id, uint32_t flags, int ctx_id)
++   }
++   /* The server must observe this new session before the guest can use it. */
++   return VCMD_PD2_APP_PRESENT_COPY;
++}
++
++int vtest_app_present(uint32_t res_id, uint32_t window, uint32_t flags, int ctx_id)
+ {
+    if (p2.off)
+       return VCMD_PD2_APP_PRESENT_OFF;
++   if (!window)
++      return VCMD_PD2_APP_PRESENT_COPY;
+    if (!vtest_app_present_available())
+       return p2_off("no app socket");
+    struct virgl_renderer_resource_info info;
+    memset(&info, 0, sizeof(info));
+-   if (virgl_renderer_resource_get_info((int)res_id, &info) != 0 || info.tex_id == 0 || info.depth > 1 ||
++   if ((flags & VCMD_PD2_APP_PRESENT_WITHDRAW) || !res_id ||
++       virgl_renderer_resource_get_info((int)res_id, &info) != 0 || info.tex_id == 0 || info.depth > 1 ||
+        info.width == 0 || info.height == 0 || info.width > 8192 || info.height > 8192 || !p2_format(info.virgl_format)) {
++      p2_withdraw(window);
+       p2.copied++;
+       p2_stats();
+       return VCMD_PD2_APP_PRESENT_COPY;
+    }
+    bool wanted = (flags & VCMD_PD2_APP_PRESENT_WANTED) != 0;
+-   bool connected = p2.sock >= 0 && p2.width == info.width && p2.height == info.height;
+-   bool dropped = p2.sock < 0 && p2.dropped_width == info.width && p2.dropped_height == info.height;
+-   if ((connected && !wanted) || dropped) {
++   struct p2_pool *pool = p2_window_pool(window, info.width, info.height);
++   bool matches = pool->window == window && pool->width == info.width && pool->height == info.height;
++   bool connected = matches && pool->sock >= 0 && !p2_peer_closed(pool);
++   if ((connected && !wanted) || (matches && pool->blocked)) {
+       p2.copied++;
+       p2_stats();
+       return VCMD_PD2_APP_PRESENT_COPY;
+@@ -461,8 +516,8 @@
+    }
+    bool ordered = p2_order_after(before);
+    eglDestroySyncKHR(dpy, before);
+-   int result = ordered ? p2_frame(&info, connected, wanted) : p2_off("cannot wait for the client draws");
+-   if (result == VCMD_PD2_APP_PRESENT_OFF && !p2_disconnect())
++   int result = ordered ? p2_frame(pool, &info, window, connected) : p2_off("cannot wait for the client draws");
++   if (result == VCMD_PD2_APP_PRESENT_OFF && !p2_disconnect(pool))
+       result = -1;
+    if (eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, vrend_ctx) != EGL_TRUE) {
+       p2_off("cannot restore the client context");
+@@ -472,7 +527,7 @@
+     * -1 ends this client's vtest command stream through the normal dispatch path. */
+    if (result < 0)
+       return result;
+-   if (p2.last_blit != EGL_NO_SYNC_KHR && !p2_order_after(p2.last_blit)) {
++   if (pool->last_blit != EGL_NO_SYNC_KHR && !p2_order_after(pool->last_blit)) {
+       p2_off("cannot order client work after the blit");
+       return -1;
+    }

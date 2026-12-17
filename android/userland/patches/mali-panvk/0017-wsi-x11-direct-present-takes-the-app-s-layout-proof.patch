@@ -1,0 +1,82 @@
+wsi/x11: the direct present takes the app's proof of a linear layout
+
+The shared WSI (radv-xclipse/0004) accepts an app buffer only when it can read its layout from the
+gralloc handle: Qualcomm's and Google's (gchips) allocators. A MediaTek Mali's handle has three fds
+(anon_inode:gralloc_extra, the dma-buf, an ashmem region) and is neither, so the game went through
+the X screen. Now the HELLO asks the app for a proof (pd2_present_layout.h). The app writes a
+position-coded pattern through the raw dma-buf at linear offsets and reads it back through
+gralloc's CPU lock; then it names the fd with the pixels and the row pitch in a LAYOUT message
+after each handle. The handle's own metadata still goes first. The proof counts only when it names
+an fd of this handle and the row pitch of the GraphicBuffer's stride; with no proof the buffer
+goes to the X screen as before. A missing LAYOUT message ends the direct present (the X screen).
+
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -73,6 +73,7 @@
+ 
+ #ifdef __linux__
+ #include "pd2_present.h"
++#include "pd2_present_layout.h"
+ #include <poll.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+@@ -2735,7 +2736,7 @@ sw_direct_open(struct x11_swapchain *chain)
+    u_cnd_monotonic_init(&d->freed);
+    int buffer_fds[SW_DIRECT_MAX_BUFFERS];
+    uint32_t strides[SW_DIRECT_MAX_BUFFERS];
+-   uint32_t received = 0;
++   uint32_t received = 0, proven_by_app = 0;
+    const char *why = NULL;
+ 
+    d->sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+@@ -2751,7 +2752,9 @@ sw_direct_open(struct x11_swapchain *chain)
+       goto fail;
+    }
+    setsockopt(d->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+-   if (!sw_direct_send(d->sock, PD2_MSG_HELLO, chain->window, chain->extent.width, chain->extent.height, d->count, 0)) {
++   /* The app proves the layout of the buffers whose gralloc handle this WSI cannot read. */
++   if (!sw_direct_send(d->sock, PD2_MSG_HELLO, chain->window, chain->extent.width, chain->extent.height, d->count,
++                       PD2_PRESENT_WANTS_LAYOUT)) {
+       why = "HELLO";
+       goto fail;
+    }
+@@ -2778,7 +2781,27 @@ sw_direct_open(struct x11_swapchain *chain)
+                 (uint32_t)words[SW_DIRECT_GB01_HEIGHT] == chain->extent.height &&
+                 (uint32_t)words[SW_DIRECT_GB01_STRIDE] >= chain->extent.width &&
+                 (uint32_t)words[SW_DIRECT_GB01_STRIDE] <= SW_DIRECT_MAX_STRIDE;
++      /* The app's LAYOUT for this slot follows its handle. The handle's own metadata goes
++       * first; the app's proof counts only when it names this handle's fd and the row pitch of
++       * the GraphicBuffer's stride. */
++      struct pd2_present_msg layout;
++      int no_fds;
++      bool has_layout = pd2_recv_packet(d->sock, &layout, sizeof(layout), 0, NULL, 0, &no_fds) == (ssize_t)sizeof(layout) &&
++                        layout.magic == PD2_PRESENT_MAGIC && layout.version == PD2_PRESENT_VERSION &&
++                        layout.type == PD2_MSG_LAYOUT && layout.index == received &&
++                        layout.width == chain->extent.width && layout.height == chain->extent.height;
++      if (!has_layout) {
++         for (int f = 0; f < nfds; f++)
++            close(fds[f]);
++         why = "LAYOUT";
++         goto fail;
++      }
+       int data_fd = ok ? sw_direct_linear_fd(words, nfds) : -1;
++      if (data_fd < 0 && ok && layout.count != PD2_PRESENT_NO_LAYOUT && layout.count < (uint32_t)nfds &&
++          layout.format == (uint32_t)words[SW_DIRECT_GB01_STRIDE] * 4) {
++         data_fd = (int)layout.count;
++         proven_by_app++;
++      }
+       for (int f = 0; f < nfds; f++) {
+          if (f != data_fd)
+             close(fds[f]);
+@@ -2815,8 +2838,9 @@ sw_direct_open(struct x11_swapchain *chain)
+    }
+    d->reader_started = true;
+    chain->direct = d;
+-   fprintf(stderr, "MESA: direct present: %ux%u, %u images into %u app buffers\n",
+-           chain->extent.width, chain->extent.height, chain->base.image_count, d->count);
++   fprintf(stderr, "MESA: direct present: %ux%u, %u images into %u app buffers%s\n",
++           chain->extent.width, chain->extent.height, chain->base.image_count, d->count,
++           proven_by_app ? " (linear layout proven by the app)" : "");
+    return;
+ 
+ fail:

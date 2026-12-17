@@ -286,4 +286,4 @@ After the install, you can turn Play Protect and Auto Blocker on again. The name
 4. Attach the file to an [issue](https://github.com/Pocketward/pd2-launcher-android/issues). Write your device's model, its Android version and its GPU (the **Check** screen shows them), and what occurred.
 5. Turn off **Detailed logging**. While it is on, the logs fill up faster.
 
-**Save logs** is also below an error on the **Check**, **Download** and **Install** screens, and on **Repair**. To send the logs, share the saved file. The logs contain no CD keys, but they can show your character names and network addresses.
+**Save logs** is also below an error on the **Check**, **Download** and **Install** screens, and on **Repair**. To send the logs, share the saved file. The logs contain no CD keys, but they can show your character names, your controllers' names and network addresses.

@@ -1,0 +1,323 @@
+wsi/x11: use the shared window and buffer release protocol
+
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -72,9 +72,8 @@
+ #endif
+ 
+ #ifdef __linux__
+-#include <linux/sync_file.h>
++#include "pd2_present.h"
+ #include <poll.h>
+-#include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -2243,13 +2242,10 @@ sw_stamp(struct x11_swapchain *chain, ui
+  * its buffers instead of the last frame staying on the screen.
+  *
+  * The socket is AF_UNIX SOCK_SEQPACKET; every message is one struct
+- * sw_direct_msg, a sync_file beside it as SCM_RIGHTS where there is one.
++ * pd2_present_msg, a sync_file beside it as SCM_RIGHTS where there is one.
+  */
+-#define SW_DIRECT_MAGIC 0x50443250u /* "P2DP" in memory */
+-#define SW_DIRECT_VERSION 1
+ #define SW_DIRECT_MAX_IMAGES 4
+-#define SW_DIRECT_MAX_BUFFERS 5
+-#define SW_DIRECT_WAIT_NS (100 * 1000 * 1000)
++#define SW_DIRECT_MAX_BUFFERS PD2_PRESENT_MAX_SLOTS
+ #define SW_DIRECT_WANTED_WORD (192 / sizeof(uint32_t))
+ /* GraphicBuffer's flattened form ('GB01'), AOSP libs/ui GraphicBuffer::flatten. */
+ #define SW_DIRECT_GB01 0x47423031
+@@ -2269,26 +2265,12 @@ sw_stamp(struct x11_swapchain *chain, ui
+ #define SW_DIRECT_QCOM_TILED 0x02000000
+ #define SW_DIRECT_QCOM_UBWC 0x08000000
+ #define SW_DIRECT_QCOM_UBWC_PI 0x40000000
+-#define SW_DIRECT_AHB_R8G8B8A8 1
+-
+-enum sw_direct_type {
+-   SW_DIRECT_HELLO = 1,   /* to the app: width, height, count */
+-   SW_DIRECT_BUFFERS = 2, /* from the app: width, height, count, format; then the buffers */
+-   SW_DIRECT_PRESENT = 3, /* to the app: index (the buffer is ready), count: present mode + 1,
+-                           * format: the frame's times' serial (sw_stamp; 0: none) */
+-   SW_DIRECT_RELEASE = 4, /* from the app: index, + release fence */
+-};
+-
+ enum sw_direct_state {
+    SW_DIRECT_FREE,     /* ours to blit into */
+    SW_DIRECT_RESERVED, /* this present's blit goes into it */
+    SW_DIRECT_HELD,     /* the app has it */
+ };
+ 
+-struct sw_direct_msg {
+-   uint32_t magic, version, type, index, width, height, count, format;
+-};
+-
+ struct sw_direct {
+    int sock;
+    uint32_t count;
+@@ -2312,7 +2294,7 @@ static bool
+ sw_direct_send(int sock, uint32_t type, uint32_t index, uint32_t width, uint32_t height, uint32_t count,
+                uint32_t format)
+ {
+-   struct sw_direct_msg m = { SW_DIRECT_MAGIC, SW_DIRECT_VERSION, type, index, width, height, count, format };
++   struct pd2_present_msg m = { PD2_PRESENT_MAGIC, PD2_PRESENT_VERSION, type, index, width, height, count, format };
+    ssize_t n;
+    do {
+       n = send(sock, &m, sizeof(m), MSG_NOSIGNAL);
+@@ -2320,48 +2302,6 @@ sw_direct_send(int sock, uint32_t type,
+    return n == (ssize_t)sizeof(m);
+ }
+ 
+-/* One message into [data], its descriptors into [fds] (the rest closed).
+- * Returns its length, 0 at the end, -1 on an error. */
+-static ssize_t
+-sw_direct_recv(int sock, void *data, size_t cap, int *fds, int max_fds, int *nfds)
+-{
+-   struct iovec iov = { data, cap };
+-   union {
+-      char buf[CMSG_SPACE(16 * sizeof(int))];
+-      struct cmsghdr align;
+-   } control;
+-   struct msghdr msg = {
+-      .msg_iov = &iov, .msg_iovlen = 1,
+-      .msg_control = control.buf, .msg_controllen = sizeof(control.buf),
+-   };
+-   ssize_t n;
+-   do {
+-      n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+-   } while (n < 0 && errno == EINTR);
+-   *nfds = 0;
+-   if (n < 0)
+-      return -1;
+-   for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
+-      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+-         continue;
+-      int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+-      int *got = (int *)CMSG_DATA(c);
+-      for (int i = 0; i < count; i++) {
+-         if (*nfds < max_fds)
+-            fds[(*nfds)++] = got[i];
+-         else
+-            close(got[i]);
+-      }
+-   }
+-   if (n == 0 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+-      for (int i = 0; i < *nfds; i++)
+-         close(fds[i]);
+-      *nfds = 0;
+-      return -1;
+-   }
+-   return n;
+-}
+-
+ /* Whether the app wants the game's frames in its buffers now (else on the
+  * X screen); without the present counter's page, always. */
+ static bool
+@@ -2373,90 +2313,44 @@ sw_direct_wanted(void)
+    return __atomic_load_n(&sw_present_counter[SW_DIRECT_WANTED_WORD], __ATOMIC_ACQUIRE) != 0;
+ }
+ 
+-/* Marks held buffer [b] free and wakes a present waiting for one. */
++static bool
++sw_direct_held(void *data, uint32_t b)
++{
++   struct sw_direct *d = data;
++   mtx_lock(&d->lock);
++   bool held = d->state[b] == SW_DIRECT_HELD;
++   mtx_unlock(&d->lock);
++   return held;
++}
++
+ static void
+-sw_direct_release(struct sw_direct *d, uint32_t b)
++sw_direct_release(void *data, uint32_t b)
+ {
++   struct sw_direct *d = data;
+    mtx_lock(&d->lock);
+-   if (d->state[b] == SW_DIRECT_HELD)
+-      d->state[b] = SW_DIRECT_FREE;
++   d->state[b] = SW_DIRECT_FREE;
+    u_cnd_monotonic_broadcast(&d->freed);
+    mtx_unlock(&d->lock);
+ }
+ 
+-/* Poll release fences alongside the socket so closing a swapchain can
+- * always stop the reader. Buffer b owns slot b + 1. poll ignores a
+- * negative descriptor until the app supplies a fence for that slot. */
+ static int
+ sw_direct_reader(void *data)
+ {
+    struct sw_direct *d = data;
++   static const struct pd2_release_ops ops = { sw_direct_held, sw_direct_release };
+    u_thread_setname("WSI direct present");
+-   /* Each held buffer's release fence still to signal, or -1. */
+    int fences[SW_DIRECT_MAX_BUFFERS];
+-   for (uint32_t b = 0; b < SW_DIRECT_MAX_BUFFERS; b++)
++   for (uint32_t b = 0; b < d->count; b++)
+       fences[b] = -1;
+-   for (;;) {
+-      struct pollfd p[1 + SW_DIRECT_MAX_BUFFERS] = { { d->sock, POLLIN, 0 } };
+-      for (uint32_t b = 0; b < d->count; b++)
+-         p[b + 1] = (struct pollfd) { fences[b], POLLIN, 0 };
+-      if (poll(p, 1 + d->count, -1) < 0) {
+-         if (errno == EINTR)
+-            continue;
+-         break;
+-      }
+-      /* Only a signalled sync file permits reuse. Retire the connection on errors. */
+-      for (uint32_t b = 0; b < d->count; b++) {
+-         if (p[b + 1].revents == 0)
+-            continue;
+-         /* sync_file_poll returns POLLIN for a signalled error fence too. */
+-         struct sync_file_info info = {0};
+-         int ret;
+-         do {
+-            ret = ioctl(fences[b], SYNC_IOC_FILE_INFO, &info);
+-         } while (ret < 0 && errno == EINTR);
+-         if (p[b + 1].revents != POLLIN || ret < 0 || info.status != 1)
+-            goto done;
+-         close(fences[b]);
+-         fences[b] = -1;
+-         sw_direct_release(d, b);
+-      }
+-      if (p[0].revents == 0)
+-         continue;
+-      struct sw_direct_msg m;
+-      int fds[4], nfds;
+-      ssize_t n = sw_direct_recv(d->sock, &m, sizeof(m), fds, 4, &nfds);
+-      if (n <= 0)
+-         break;
+-      if (n != (ssize_t)sizeof(m) || m.magic != SW_DIRECT_MAGIC || m.version != SW_DIRECT_VERSION ||
+-          m.type != SW_DIRECT_RELEASE || m.index >= d->count || nfds > 1) {
+-         for (int i = 0; i < nfds; i++)
+-            close(fds[i]);
+-         break;
+-      }
+-      mtx_lock(&d->lock);
+-      bool held = d->state[m.index] == SW_DIRECT_HELD;
+-      mtx_unlock(&d->lock);
+-      if (!held || fences[m.index] >= 0) {
+-         /* A duplicate release must never replace a pending fence. */
+-         if (nfds > 0)
+-            close(fds[0]);
+-      } else if (nfds == 0) {
+-         sw_direct_release(d, m.index);
+-      } else {
+-         fences[m.index] = fds[0];
+-      }
+-   }
+-done:
+-   for (uint32_t b = 0; b < SW_DIRECT_MAX_BUFFERS; b++) {
+-      if (fences[b] >= 0)
+-         close(fences[b]);
+-   }
++   while (pd2_wait_releases(d->sock, d->count, fences, -1, &ops, d) >= 0) {}
+    mtx_lock(&d->lock);
+    d->gone = true;
++   shutdown(d->sock, SHUT_RDWR);
+    u_cnd_monotonic_broadcast(&d->freed);
+    mtx_unlock(&d->lock);
+-   shutdown(d->sock, SHUT_RDWR);
++   for (uint32_t b = 0; b < d->count; b++)
++      if (fences[b] >= 0)
++         close(fences[b]);
+    return 0;
+ }
+ 
+@@ -2536,7 +2430,7 @@ sw_direct_linear_fd(const int32_t *words
+       if (qti.magic == SW_DIRECT_QCOM_MAGIC &&
+           !(qti.flags & (SW_DIRECT_QCOM_TILED | SW_DIRECT_QCOM_UBWC | SW_DIRECT_QCOM_UBWC_PI)) &&
+           qti.stride == stride && qti.alloc_height >= height &&
+-          qti.width == width && qti.height == height && qti.format == SW_DIRECT_AHB_R8G8B8A8 &&
++          qti.width == width && qti.height == height && qti.format == PD2_PRESENT_RGBA8 &&
+           qti.layers == 1 && qti.offset == 0 && qti.size >= (uint64_t)stride * height * 4)
+          return 0;
+    }
+@@ -2550,7 +2444,7 @@ sw_direct_linear_fd(const int32_t *words
+       const struct sw_gchips_plane *plane = &google.planes[0];
+       if (google.magic == 0x03141592 && google.data_fds == 1 && google.layers == 1 &&
+           google.width == width && google.height == height && google.stride == (uint32_t)stride &&
+-          google.requested_format == SW_DIRECT_AHB_R8G8B8A8 && google.alloc_format == SW_DIRECT_AHB_R8G8B8A8 &&
++          google.requested_format == PD2_PRESENT_RGBA8 && google.alloc_format == PD2_PRESENT_RGBA8 &&
+           google.offset == 0 && plane->offset == 0 && plane->fd_index == 0 &&
+           plane->row_pitch == (uint64_t)stride * 4 && plane->size >= plane->row_pitch * height &&
+           google.planes[1].row_pitch == 0 && google.planes[2].row_pitch == 0)
+@@ -2881,31 +2775,29 @@ sw_direct_open(struct x11_swapchain *cha
+       goto fail;
+    }
+    setsockopt(d->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+-   if (!sw_direct_send(d->sock, SW_DIRECT_HELLO, 0, chain->extent.width, chain->extent.height, d->count, 0)) {
++   if (!sw_direct_send(d->sock, PD2_MSG_HELLO, 0, chain->extent.width, chain->extent.height, d->count, 0)) {
+       why = "HELLO";
+       goto fail;
+    }
+-   struct sw_direct_msg m;
++   struct pd2_present_msg m;
+    int fds[16], nfds;
+-   ssize_t got = sw_direct_recv(d->sock, &m, sizeof(m), fds, 16, &nfds);
+-   for (int f = 0; f < nfds; f++)
+-      close(fds[f]);
+-   if (got != (ssize_t)sizeof(m) || m.magic != SW_DIRECT_MAGIC || m.version != SW_DIRECT_VERSION ||
+-       m.type != SW_DIRECT_BUFFERS || m.count != d->count ||
++   ssize_t got = pd2_recv_packet(d->sock, &m, sizeof(m), 0, NULL, 0, &nfds);
++   if (got != (ssize_t)sizeof(m) || m.magic != PD2_PRESENT_MAGIC || m.version != PD2_PRESENT_VERSION ||
++       m.type != PD2_MSG_BUFFERS || m.count != d->count ||
+        m.width != chain->extent.width || m.height != chain->extent.height ||
+-       m.format != SW_DIRECT_AHB_R8G8B8A8) {
++       m.format != PD2_PRESENT_RGBA8) {
+       why = "BUFFERS";
+       goto fail;
+    }
+    for (; received < d->count; received++) {
+       int32_t words[1024];
+-      ssize_t n = sw_direct_recv(d->sock, words, sizeof(words), fds, 16, &nfds);
++      ssize_t n = pd2_recv_packet(d->sock, words, sizeof(words), 0, fds, 16, &nfds);
+       /* The ints follow the header and must lie within the message. */
+       bool ok = n >= SW_DIRECT_GB01_HEADER * 4 && words[0] == SW_DIRECT_GB01 && nfds >= 1 &&
+                 nfds == words[SW_DIRECT_GB01_NUM_FDS] &&
+                 words[SW_DIRECT_GB01_NUM_INTS] >= 0 &&
+                 words[SW_DIRECT_GB01_NUM_INTS] <= n / 4 - SW_DIRECT_GB01_HEADER &&
+-                words[SW_DIRECT_GB01_FORMAT] == SW_DIRECT_AHB_R8G8B8A8 &&
++                words[SW_DIRECT_GB01_FORMAT] == PD2_PRESENT_RGBA8 &&
+                 (uint32_t)words[SW_DIRECT_GB01_WIDTH] == chain->extent.width &&
+                 (uint32_t)words[SW_DIRECT_GB01_HEIGHT] == chain->extent.height &&
+                 (uint32_t)words[SW_DIRECT_GB01_STRIDE] >= chain->extent.width &&
+@@ -2960,7 +2852,7 @@ fail:
+ }
+ 
+ /* wsi_swapchain::direct_blit: image [image_index] goes to a free app buffer
+- * when the app wants the frames, waiting for one at most SW_DIRECT_WAIT_NS. */
++ * when the app wants the frames, waiting for one at most PD2_PRESENT_WAIT_NS. */
+ static VkCommandBuffer
+ x11_direct_blit(struct wsi_swapchain *wsi_chain, uint32_t image_index, uint32_t queue_family_index)
+ {
+@@ -2971,7 +2863,7 @@ x11_direct_blit(struct wsi_swapchain *ws
+    bool wanted = sw_direct_wanted();
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+-   timespec_add_nsec(&deadline, &deadline, SW_DIRECT_WAIT_NS);
++   timespec_add_nsec(&deadline, &deadline, PD2_PRESENT_WAIT_NS);
+    int chosen = -1;
+    mtx_lock(&d->lock);
+    /* A reservation whose present never reached the queue thread (a failed submission) is free. */
+@@ -3038,7 +2930,7 @@ x11_present_direct(struct x11_swapchain
+    d->state[b] = SW_DIRECT_HELD;
+    mtx_unlock(&d->lock);
+    uint32_t serial = sw_stamps_publish(chain->images[image_index].sw_stamps);
+-   if (!sw_direct_send(d->sock, SW_DIRECT_PRESENT, (uint32_t)b, chain->extent.width, chain->extent.height, (uint32_t)chain->images[image_index].present_mode + 1, serial)) {
++   if (!sw_direct_send(d->sock, PD2_MSG_PRESENT, (uint32_t)b, chain->extent.width, chain->extent.height, (uint32_t)chain->images[image_index].present_mode + 1, serial)) {
+       /* The app has gone, or cannot be told: the next presents use PutImage.
+        * The shutdown ends the reader and tells an app still there to stop
+        * showing its buffers. */
+@@ -3046,8 +2938,9 @@ x11_present_direct(struct x11_swapchain
+       d->gone = true;
+       mtx_unlock(&d->lock);
+       shutdown(d->sock, SHUT_RDWR);
++   } else {
++      sw_present_counted();
+    }
+-   sw_present_counted();
+    wsi_queue_push(&chain->acquire_queue, image_index);
+ 
+    VkResult result = VK_SUCCESS;

@@ -7,11 +7,11 @@
 #   userland    layer 2: the userland's assets, and its nine parts, each its own package
 #   wine        Wine, wowbox64.dll and the sound plugin, each its own package; nothing when the
 #               runtime's package exists
-#   engine      checks the pinned engine's XInput bridge (always), then the engine's package (built
+#   engine      checks the engine's XInput bridge (always), then the engine's package (built
 #               here; no ARM64 code runs here: the arm64 job attests it)
 #   devdriver   the system-driver mode's servers (devdriver/build.sh) with the NDK from sdkmanager
 #   arm64       on ubuntu-24.04-arm, in every build: the userland's relocated runs
-#               (userland/check-relocated.sh) and the engine's attest (engine/build.sh --attest),
+#               (userland/check-relocated.sh) and the engine's attest (android/engine/build.sh --attest),
 #               whose engine goes to the apk job as the artifact "engine"; and when the runtime has
 #               no package, the prefix templates (runtime/prefix.sh: Wine runs natively, and the steps
 #               that need no particular CPU run on the runner itself, as no amd64 container runs there)
@@ -42,6 +42,10 @@ on:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    working-directory: android
 
 jobs:
   # The image is about 2.4 GB, and its build needs about twice that on the disk. It is built here

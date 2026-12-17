@@ -1,0 +1,15 @@
+Subject: [PATCH] venus: close the retained udmabuf on Vulkan allocation failure
+
+The imported fd and the fd retained for the resource each have their own reference. Release both when allocation fails.
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -410,6 +410,8 @@
+    if (!mem) {
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
++      if (udmabuf_fd >= 0)
++         close(udmabuf_fd);
+       if (gbm_bo)
+          vkr_gbm_bo_destroy(gbm_bo);
+       vkr_mtl_shm_free(mtl_shm);

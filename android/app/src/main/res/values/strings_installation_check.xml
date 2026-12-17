@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The installation check's four parts (InstallationParts.kt, ui/nshflow/InstallationFlow.kt), in check order. -->
+    <string name="part_system">This device</string>
+    <string name="part_runtime">Wine and Windows environment</string>
+    <string name="part_game">Diablo II and Lord of Destruction</string>
+    <string name="part_pd2">Project Diablo 2</string>
+    <string name="part_d2">Diablo II</string>
+    <string name="part_lod">Lord of Destruction</string>
+    <string name="runtime_ready">Ready</string>
+    <string name="runtime_missing">Set up with the game</string>
+    <string name="runtime_needs_repair">Needs repair</string>
+    <string name="part_waiting">Waiting</string>
+    <string name="part_not_installed">Not installed</string>
+    <string name="part_checking">Comparing files</string>
+    <string name="part_files_match">Files match</string>
+    <string name="part_files_match_ignored">Files match · %1$d ignored</string>
+    <string name="part_count_ignored">%1$d ignored</string>
+    <string name="part_asked_next">Asked next</string>
+    <string name="file_ignored">Ignored</string>
+    <string name="pd2_update_row">PD2 update</string>
+    <string name="pd2_update_available_row">A new version is available · install it from Play</string>
+
+    <string name="installation_checking_title">Checking your installation</string>
+    <string name="installation_checking_intro">The launcher checks this device, Wine, the game and PD2 before it changes anything.</string>
+    <string name="installation_rechecking_title">Checking everything again</string>
+    <string name="installation_rechecking_intro">Every fix ends with the same full check, so you know what is still wrong.</string>
+    <string name="installation_decide_title">Some files need your choice</string>
+    <string name="installation_decide_intro">Continue to choose, for the game and for PD2, whether to keep the files as they are or fix them.</string>
+    <string name="installation_check_failed_title">The check did not finish</string>
+    <string name="installation_check_failed_intro">The game files could not all be read. Check again to try once more.</string>
+
+    <string name="decide_game_title">Diablo II files differ</string>
+    <string name="decide_game_intro">Ignore keeps them as they are, and later checks won\'t ask again until one changes. Fix reinstalls Diablo II and Lord of Destruction from the installers, then checks everything again.</string>
+    <string name="decide_game_fix_title">Diablo II needs a fix</string>
+    <string name="decide_game_fix_intro">A missing or unreadable file can\'t be ignored. Fix reinstalls Diablo II and Lord of Destruction from the installers, then checks everything again.</string>
+    <string name="decide_pd2_title">PD2 files differ</string>
+    <string name="decide_pd2_intro">Ignore keeps them as they are. Fix downloads just these files from PD2\'s server, checks each, and then checks everything again.</string>
+    <string name="decide_pd2_fix_title">PD2 needs a fix</string>
+    <string name="decide_pd2_fix_intro">A missing or unreadable file can\'t be ignored. Fix downloads it again from PD2\'s server, checks it, and then checks everything again.</string>
+    <string name="action_ignore">Ignore</string>
+    <string name="action_fix">Fix</string>
+    <string name="action_enter_keys">Enter CD keys</string>
+    <string name="action_update_pd2">Update PD2</string>
+
+    <string name="fix_game_download_title">Downloading the installers</string>
+    <string name="fix_game_install_title">Reinstalling the game</string>
+    <string name="fix_game_intro">Saves, settings, PD2 and your Diablo II folder are kept. Only the launcher\'s copy changes.</string>
+    <string name="fix_installers">Blizzard installers</string>
+    <string name="fix_installers_saved">Saved and verified · nothing to download</string>
+    <string name="fix_installers_downloading">Downloading</string>
+    <string name="fix_installers_first">Downloaded first</string>
+    <string name="fix_reinstall">Reinstall Diablo II and Lord of Destruction</string>
+    <string name="fix_reinstall_running">Installing with your stored CD keys</string>
+    <string name="fix_next">Next</string>
+    <string name="fix_done">Done</string>
+    <string name="fix_recheck">Check everything again</string>
+    <string name="fix_then">Then</string>
+    <string name="fix_pd2_title">Downloading PD2 files</string>
+    <string name="fix_pd2_intro">Only these files come from PD2\'s server. Each is checked before it replaces the old one.</string>
+    <string name="fix_file_verified">Verified</string>
+    <string name="fix_file_downloading">Downloading</string>
+    <string name="fix_stopped_title">The fix did not finish</string>
+    <string name="fix_stopped_intro">Nothing counts as fixed until the check passes. Try again keeps what already verified.</string>
+    <string name="fix_file_unfinished">Did not finish</string>
+
+    <!-- Why a Fix stopped, by the engine's code (ui/nshflow/InstallationFlow.kt, fixFailure). -->
+    <string name="fix_failure_keys">The CD keys stored in the game could not be read. Enter your two CD keys, and the game is reinstalled with them.</string>
+    <string name="fix_failure_keys_refused">The installers refused a CD key you entered. Enter your two CD keys again.</string>
+    <string name="fix_failure_not_managed">This game is not in the launcher\'s own folder, so the launcher can\'t reinstall it.</string>
+    <string name="fix_failure_base_game">Diablo II must be installed before it can be fixed.</string>
+    <string name="fix_failure_not_in_manifest">PD2\'s server does not list this file. When a PD2 update is available, Update PD2 gets it, then everything is checked again.</string>
+    <string name="fix_failure_update_required">These files belong to a newer PD2. Update PD2 to get them, then everything is checked again.</string>
+    <string name="fix_failure_digest">A downloaded file did not match PD2\'s list. Try again.</string>
+    <string name="fix_failure_download">The download did not finish. Check the connection and try again.</string>
+    <string name="fix_failure_write">A file in the PD2 folder could not be replaced, so nothing was changed. Make sure the folder can be written to, then try again.</string>
+    <string name="fix_failure_other">The fix did not finish. Try again.</string>
+</resources>

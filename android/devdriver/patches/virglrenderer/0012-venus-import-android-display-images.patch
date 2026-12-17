@@ -1,0 +1,1016 @@
+Subject: [PATCH] venus: import display images on the owning render device
+
+The vtest client sends its connected Android display socket to its render
+context. The worker receives each complete AHardwareBuffer and publishes
+the wire image ID only after dedicated allocation and binding succeed.
+A rejected import leaves the Venus context available for X presentation.
+
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -82,6 +82,8 @@
+    'venus/vkr_device.c',
+    'venus/vkr_device_memory.c',
+    'venus/vkr_android_memory.c',
++   'venus/vkr_android_display.c',
++   'venus/vkr_display_registration.c',
+    'venus/vkr_resource_memory.c',
+    'venus/vkr_host_copy.c',
+    'venus/vkr_image.c',
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -561,10 +561,23 @@
+    free(ctx);
+ }
+ 
++static bool
++proxy_context_import_display(struct virgl_context *base, const struct pd2_venus_display_import *info,
++                             int socket_fd, int32_t *result)
++{
++   struct proxy_context *ctx = (struct proxy_context *)base;
++   const struct render_context_op_import_display_request req = {
++      .header.op = RENDER_CONTEXT_OP_IMPORT_DISPLAY, .info = *info,
++   };
++   return proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &socket_fd, 1) &&
++          proxy_socket_receive_reply(&ctx->socket, result, sizeof(*result));
++}
++
+ static void
+ proxy_context_init_base(struct proxy_context *ctx)
+ {
+    ctx->base.destroy = proxy_context_destroy;
++   ctx->base.import_display = proxy_context_import_display;
+    ctx->base.attach_resource = proxy_context_attach_resource;
+    ctx->base.detach_resource = proxy_context_detach_resource;
+    ctx->base.transfer_3d = proxy_context_transfer_3d;
+--- /dev/null
++++ b/src/venus/vkr_android_display.c
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_android_display.h"
++
++#include <stddef.h>
++
++void
++vkr_display_destroy(const struct vkr_display_device *dev, struct vkr_display_image *image)
++{
++   if (image->image)
++      dev->DestroyImage(dev->device, image->image, NULL);
++   if (image->memory)
++      dev->FreeMemory(dev->device, image->memory, NULL);
++   *image = (struct vkr_display_image){ 0 };
++}
++
++#if defined(__ANDROID__) || defined(VKR_TEST_NATIVE_AHB)
++#include <android/hardware_buffer.h>
++#include <stdbool.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++
++/* The NDK consumes the entire gralloc handle. Bound its read even if the
++ * app closes mid-handshake or another reader empties the socket. */
++static AHardwareBuffer *
++receive_buffer(int fd)
++{
++   struct sockaddr_storage peer;
++   socklen_t len = sizeof(peer);
++   if (getpeername(fd, (struct sockaddr *)&peer, &len) || peer.ss_family != AF_UNIX)
++      return NULL;
++
++   int type;
++   len = sizeof(type);
++   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET)
++      return NULL;
++
++   struct timeval saved;
++   len = sizeof(saved);
++   const struct timeval timeout = { .tv_usec = 250000 };
++   if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &saved, &len) ||
++       setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
++      return NULL;
++   AHardwareBuffer *buffer = NULL;
++   int result = AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer);
++   if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &saved, len) || result) {
++      if (buffer)
++         AHardwareBuffer_release(buffer);
++      return NULL;
++   }
++   return buffer;
++}
++
++static bool
++supports_blit(const struct vkr_display_device *dev, uint32_t width, uint32_t height, VkFormat format)
++{
++   const VkExternalMemoryHandleTypeFlagBits handle =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++   const VkPhysicalDeviceExternalImageFormatInfo handle_info = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++      .handleType = handle,
++   };
++   const VkPhysicalDeviceImageFormatInfo2 query = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &handle_info,
++      .format = format, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++   };
++   VkExternalImageFormatProperties external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
++   VkImageFormatProperties2 props = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &external };
++   if (dev->GetPhysicalDeviceImageFormatProperties2(dev->physical, &query, &props) != VK_SUCCESS)
++      return false;
++   VkFormatProperties features;
++   dev->GetPhysicalDeviceFormatProperties(dev->physical, format, &features);
++   return (features.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
++          (external.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) &&
++          (external.externalMemoryProperties.compatibleHandleTypes & handle) &&
++          (props.imageFormatProperties.sampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
++          width <= props.imageFormatProperties.maxExtent.width && height <= props.imageFormatProperties.maxExtent.height;
++}
++
++static VkResult
++bind_buffer(const struct vkr_display_device *dev, AHardwareBuffer *buffer, uint32_t width,
++            uint32_t height, VkFormat format, struct vkr_display_image *out)
++{
++   AHardwareBuffer_Desc desc;
++   AHardwareBuffer_describe(buffer, &desc);
++   if (desc.width != width || desc.height != height || desc.layers != 1 ||
++       desc.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM ||
++       !(desc.usage & (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT)) ||
++       (desc.usage & (AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT | AHARDWAREBUFFER_USAGE_GPU_MIPMAP_COMPLETE)))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   VkAndroidHardwareBufferFormatPropertiesANDROID layout = {
++      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
++   };
++   VkAndroidHardwareBufferPropertiesANDROID props = {
++      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, .pNext = &layout,
++   };
++   VkResult result = dev->GetAndroidHardwareBufferPropertiesANDROID(dev->device, buffer, &props);
++   if (result != VK_SUCCESS)
++      return result;
++   if (layout.format != format || !props.allocationSize || !props.memoryTypeBits)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   const VkExternalMemoryImageCreateInfo external = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++   };
++   const VkImageCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external, .imageType = VK_IMAGE_TYPE_2D,
++      .format = format, .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   VkImage image;
++   result = dev->CreateImage(dev->device, &info, NULL, &image);
++   if (result != VK_SUCCESS)
++      return result;
++   out->image = image;
++
++   const VkMemoryDedicatedAllocateInfo dedicated = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image,
++   };
++   const VkImportAndroidHardwareBufferInfoANDROID import = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .pNext = &dedicated, .buffer = buffer,
++   };
++   /* Android forbids querying ordinary image requirements before the first
++    * bind. The actual gralloc allocation supplies both the size and types. */
++   const VkMemoryAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import, .allocationSize = props.allocationSize,
++      .memoryTypeIndex = (uint32_t)__builtin_ctz(props.memoryTypeBits),
++   };
++   VkDeviceMemory memory;
++   result = dev->AllocateMemory(dev->device, &alloc, NULL, &memory);
++   if (result == VK_SUCCESS) {
++      out->memory = memory;
++      result = dev->BindImageMemory(dev->device, image, memory, 0);
++   }
++   if (result != VK_SUCCESS)
++      vkr_display_destroy(dev, out);
++   return result;
++}
++
++VkResult
++vkr_display_import(const struct vkr_display_device *dev, int socket_fd, uint32_t width,
++                   uint32_t height, VkFormat format, struct vkr_display_image *out)
++{
++   *out = (struct vkr_display_image){ 0 };
++   if (!dev->GetAndroidHardwareBufferPropertiesANDROID)
++      return VK_ERROR_EXTENSION_NOT_PRESENT;
++   if (!width || !height || format != VK_FORMAT_R8G8B8A8_UNORM || !supports_blit(dev, width, height, format))
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   AHardwareBuffer *buffer = receive_buffer(socket_fd);
++   if (!buffer)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   VkResult result = bind_buffer(dev, buffer, width, height, format, out);
++   AHardwareBuffer_release(buffer);
++   return result;
++}
++#elif !defined(VKR_TEST_ANDROID_DISPLAY)
++VkResult
++vkr_display_import(const struct vkr_display_device *dev, int fd, uint32_t width,
++                   uint32_t height, VkFormat format, struct vkr_display_image *out)
++{
++   (void)dev;
++   (void)fd;
++   (void)width;
++   (void)height;
++   (void)format;
++   *out = (struct vkr_display_image){ 0 };
++   return VK_ERROR_EXTENSION_NOT_PRESENT;
++}
++#endif
+--- /dev/null
++++ b/src/venus/vkr_android_display.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_ANDROID_DISPLAY_H
++#define VKR_ANDROID_DISPLAY_H
++
++#include <vulkan/vulkan.h>
++#if defined(__ANDROID__) || defined(VKR_TEST_NATIVE_AHB)
++#include <vulkan/vulkan_android.h>
++#endif
++
++#define VKR_DISPLAY_AHB_EXTENSION_NAME "VK_ANDROID_external_memory_android_hardware_buffer"
++
++struct vkr_display_device {
++   VkPhysicalDevice physical;
++   VkDevice device;
++   PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
++   PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties;
++#if defined(__ANDROID__) || defined(VKR_TEST_NATIVE_AHB)
++   PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetAndroidHardwareBufferPropertiesANDROID;
++#endif
++   PFN_vkCreateImage CreateImage;
++   PFN_vkDestroyImage DestroyImage;
++   PFN_vkAllocateMemory AllocateMemory;
++   PFN_vkFreeMemory FreeMemory;
++   PFN_vkBindImageMemory BindImageMemory;
++};
++
++struct vkr_display_image {
++   VkImage image;
++   VkDeviceMemory memory;
++};
++
++/* socket_fd is borrowed. The caller has exclusive access to the receive
++ * side throughout setup; the normal release reader starts afterwards. */
++VkResult
++vkr_display_import(const struct vkr_display_device *dev, int socket_fd, uint32_t width,
++                   uint32_t height, VkFormat format, struct vkr_display_image *out);
++
++void
++vkr_display_destroy(const struct vkr_display_device *dev, struct vkr_display_image *image);
++
++#endif
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -652,6 +652,7 @@
+ 
+    _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
+    mtx_destroy(&ctx->object_mutex);
++   mtx_destroy(&ctx->display_mutex);
+ 
+    vkr_cs_encoder_fini(&ctx->encoder);
+    vkr_cs_decoder_fini(&ctx->decoder);
+@@ -720,6 +721,8 @@
+    if (!vkr_context_wait_ring_init(ctx))
+       goto err_ctx_wait_ring_init;
+ 
++   if (mtx_init(&ctx->display_mutex, mtx_plain) != thrd_success)
++      goto err_ctx_display_mutex;
+    if (mtx_init(&ctx->object_mutex, mtx_plain) != thrd_success)
+       goto err_ctx_object_mutex;
+ 
+@@ -764,6 +767,8 @@
+ err_ctx_object_table:
+    mtx_destroy(&ctx->object_mutex);
+ err_ctx_object_mutex:
++   mtx_destroy(&ctx->display_mutex);
++err_ctx_display_mutex:
+    vkr_context_wait_ring_fini(ctx);
+ err_ctx_wait_ring_init:
+    free(ctx->debug_name);
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -82,6 +82,8 @@
+       atomic_uint report_period_us;
+    } ring_monitor;
+ 
++   /* Serializes private display imports against VkDevice destruction on a ring. */
++   mtx_t display_mutex;
+    mtx_t object_mutex;
+    struct hash_table *object_table;
+ 
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -11,6 +11,7 @@
+ #include "vkr_context.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
++#include "vkr_image.h"
+ #include "vkr_metal_helpers.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue.h"
+@@ -88,6 +89,43 @@
+    return false;
+ }
+ 
++static bool
++vkr_display_extensions_available(const struct vkr_physical_device *phys)
++{
++#if defined(__ANDROID__)
++   return phys->android_hardware_buffer && phys->queue_family_foreign;
++#elif defined(VKR_TEST_ANDROID_DISPLAY)
++   const char *enabled = getenv("PD2_TEST_ANDROID_DISPLAY");
++   return enabled && !strcmp(enabled, "1") && phys->queue_family_foreign;
++#else
++   (void)phys;
++   return false;
++#endif
++}
++
++static void
++vkr_device_init_display(struct vkr_device *dev)
++{
++   struct vkr_physical_device *phys = dev->physical_device;
++   struct vkr_display_device display = {
++      .physical = phys->base.handle.physical_device,
++      .device = dev->base.handle.device,
++      .GetPhysicalDeviceImageFormatProperties2 = phys->proc_table.GetPhysicalDeviceImageFormatProperties2,
++      .GetPhysicalDeviceFormatProperties = phys->proc_table.GetPhysicalDeviceFormatProperties,
++      .CreateImage = dev->proc_table.CreateImage, .DestroyImage = dev->proc_table.DestroyImage,
++      .AllocateMemory = dev->proc_table.AllocateMemory, .FreeMemory = dev->proc_table.FreeMemory,
++      .BindImageMemory = dev->proc_table.BindImageMemory,
++   };
++#ifdef __ANDROID__
++   display.GetAndroidHardwareBufferPropertiesANDROID =
++      (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)phys->proc_table.GetDeviceProcAddr(
++         display.device, "vkGetAndroidHardwareBufferPropertiesANDROID");
++   if (!display.GetAndroidHardwareBufferPropertiesANDROID)
++      return;
++#endif
++   dev->display = display;
++}
++
+ static void
+ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateDevice *args)
+@@ -150,6 +188,13 @@
+    const bool add_host = physical_dev->memory_plan.active && physical_dev->EXT_external_memory_host &&
+       !vkr_device_create_info_has_extension(args->pCreateInfo, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    ext_count += add_host;
++   bool use_display = vkr_display_extensions_available(physical_dev);
++   const bool add_ahb = use_display && physical_dev->android_hardware_buffer &&
++      !vkr_device_create_info_has_extension(args->pCreateInfo, VKR_DISPLAY_AHB_EXTENSION_NAME);
++   const bool add_foreign = use_display &&
++      !vkr_device_create_info_has_extension(args->pCreateInfo, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
++   const uint32_t optional_count = add_ahb + add_foreign;
++   ext_count += optional_count;
+    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+@@ -175,6 +220,10 @@
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
+       if (add_host)
+          exts[ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
++      if (add_ahb)
++         exts[ext_count++] = VKR_DISPLAY_AHB_EXTENSION_NAME;
++      if (add_foreign)
++         exts[ext_count++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+    }
+@@ -190,6 +239,15 @@
+    vn_replace_vkCreateDevice_args_handle(args);
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
++   if (args->ret != VK_SUCCESS && optional_count) {
++      /* A driver may enumerate an extension it fails to enable. Keep the
++       * requested device and the same-driver X path available in that case. */
++      ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount -= optional_count;
++      dev->base.handle.device = VK_NULL_HANDLE;
++      use_display = false;
++      args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
++                                   &dev->base.handle.device);
++   }
+    if (args->ret != VK_SUCCESS) {
+       free(exts);
+       free(dev);
+@@ -201,6 +259,8 @@
+    vkr_device_init_proc_table(dev, physical_dev->api_version,
+                               args->pCreateInfo->ppEnabledExtensionNames,
+                               args->pCreateInfo->enabledExtensionCount);
++   if (use_display)
++      vkr_device_init_display(dev);
+ 
+    if (physical_dev->EXT_external_memory_metal)
+       dev->mtl_device =
+@@ -241,6 +301,11 @@
+    VkDevice device = dev->base.handle.device;
+ 
+    assert(vkr_device_should_track_object(obj));
++
++   if (obj->type == VK_OBJECT_TYPE_IMAGE && vkr_image_release_display(dev, (struct vkr_image *)obj)) {
++      vkr_device_remove_object(ctx, dev, obj);
++      return;
++   }
+ 
+    if (ctx->on_worker_thread || dev->physical_device->memory_plan.active) {
+       switch (obj->type) {
+@@ -347,11 +412,14 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+    VkDevice device = dev->base.handle.device;
+ 
++   mtx_lock(&ctx->display_mutex);
++   dev->display_closing = true;
++   mtx_unlock(&ctx->display_mutex);
++
+    if (!list_is_empty(&dev->objects))
+       vkr_log("destroying device with valid objects");
+ 
+-   /* only wait if on workder thread to prepare for vk obj cleanup */
+-   if (ctx->on_worker_thread || dev->physical_device->memory_plan.active) {
++   if (ctx->on_worker_thread || dev->physical_device->memory_plan.active || dev->display.device) {
+       VkResult result = vk->DeviceWaitIdle(device);
+       if (result != VK_SUCCESS)
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+@@ -375,12 +443,14 @@
+ 
+    mtx_destroy(&dev->free_sync_mutex);
+ 
+-   if (destroy_vk || ctx->on_worker_thread || dev->physical_device->memory_plan.active)
++   if (destroy_vk || ctx->on_worker_thread || dev->physical_device->memory_plan.active || dev->display.device)
+       vk->DestroyDevice(device, NULL);
+ 
+    list_del(&dev->base.track_head);
+ 
++   mtx_lock(&ctx->display_mutex);
+    vkr_context_remove_object(ctx, &dev->base);
++   mtx_unlock(&ctx->display_mutex);
+ }
+ 
+ static void
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -7,6 +7,7 @@
+ #define VKR_DEVICE_H
+ 
+ #include "vkr_common.h"
++#include "vkr_android_display.h"
+ 
+ #include "vn_protocol_renderer_util.h"
+ 
+@@ -30,6 +31,8 @@
+    void *mtl_device;
+ 
+    PFN_vkGetMemoryHostPointerPropertiesEXT get_host_properties;
++   struct vkr_display_device display;
++   bool display_closing; /* protected by the context display mutex */
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ 
+--- /dev/null
++++ b/src/venus/vkr_display_registration.c
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_device.h"
++#include "vkr_image.h"
++
++static VkResult
++register_image(struct vkr_context *ctx, struct vkr_device *dev, struct vkr_image *image)
++{
++   VkResult result = VK_SUCCESS;
++   /* Publish the wire ID and install device teardown ownership together. Ring
++    * decoders cannot see the new object until it appears in both places. */
++   mtx_lock(&ctx->object_mutex);
++   mtx_lock(&dev->object_mutex);
++   if (_mesa_hash_table_search(ctx->object_table, &image->base.id))
++      result = VK_ERROR_INITIALIZATION_FAILED;
++   else if (!_mesa_hash_table_insert(ctx->object_table, &image->base.id, image))
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++   else
++      list_add(&image->base.track_head, &dev->objects);
++   mtx_unlock(&dev->object_mutex);
++   mtx_unlock(&ctx->object_mutex);
++   return result;
++}
++
++static VkResult
++import_image(struct vkr_context *ctx, const struct pd2_venus_display_import *info, int fd)
++{
++   uint64_t device_id = pd2_venus_display_get_id(info->device_id);
++   uint64_t image_id = pd2_venus_display_get_id(info->image_id);
++   /* The display lock pins devices during import. An incorrect ID can name
++    * another object, so inspect its type while the table still owns it. */
++   mtx_lock(&ctx->object_mutex);
++   const struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &device_id);
++   struct vkr_object *obj = entry ? entry->data : NULL;
++   struct vkr_device *dev = obj && obj->type == VK_OBJECT_TYPE_DEVICE ? (struct vkr_device *)obj : NULL;
++   bool new_id = image_id && !_mesa_hash_table_search(ctx->object_table, &image_id);
++   mtx_unlock(&ctx->object_mutex);
++   if (!dev || !new_id)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   if (dev->display_closing || !dev->display.device)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   struct vkr_image *image = vkr_object_alloc(sizeof(*image), VK_OBJECT_TYPE_IMAGE, image_id);
++   if (!image)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   struct vkr_display_image target;
++   VkResult result = vkr_display_import(&dev->display, fd, info->width, info->height, info->format, &target);
++   if (result == VK_SUCCESS) {
++      image->base.handle.image = target.image;
++      image->display_memory = target.memory;
++      image->display_owner = dev;
++      result = register_image(ctx, dev, image);
++      if (result == VK_SUCCESS)
++         return result;
++      vkr_display_destroy(&dev->display, &target);
++   }
++   free(image);
++   return result;
++}
++
++VkResult
++vkr_image_import_display(struct vkr_context *ctx, const struct pd2_venus_display_import *info, int fd)
++{
++   mtx_lock(&ctx->display_mutex);
++   VkResult result = import_image(ctx, info, fd);
++   mtx_unlock(&ctx->display_mutex);
++   return result;
++}
++
++bool
++vkr_image_release_display(struct vkr_device *dev, struct vkr_image *image)
++{
++   if (!image->display_memory)
++      return false;
++   assert(image->display_owner == dev);
++   struct vkr_display_image target = { .image = image->base.handle.image, .memory = image->display_memory };
++   vkr_display_destroy(&dev->display, &target);
++   image->display_memory = VK_NULL_HANDLE;
++   return true;
++}
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -47,7 +47,17 @@
+ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkDestroyImage *args)
+ {
+-   vkr_image_destroy_and_remove(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_image *image = vkr_image_from_handle(args->image);
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (image && image->display_owner && image->display_owner != dev) {
++      vkr_context_set_fatal(ctx);
++      return;
++   }
++   if (image && vkr_image_release_display(dev, image))
++      vkr_device_remove_object(ctx, dev, &image->base);
++   else
++      vkr_image_destroy_and_remove(ctx, args);
+ }
+ 
+ static void
+@@ -112,9 +122,11 @@
+ vkr_image_can_bind(struct vkr_device *dev, VkImage handle, VkDeviceMemory memory,
+                    VkDeviceSize offset, const void *pnext)
+ {
++   struct vkr_image *res = vkr_image_from_handle(handle);
++   if (res->display_memory)
++      return false;
+    if (!dev->physical_device->memory_plan.active || !memory)
+       return true;
+-   struct vkr_image *res = vkr_image_from_handle(handle);
+    struct vkr_device_memory *mem = vkr_device_memory_from_handle(memory);
+    if (!vkr_resource_accepts_memory(&res->memory, mem))
+       return false;
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -11,6 +11,8 @@
+ struct vkr_image {
+    struct vkr_object base;
+    struct vkr_resource_memory memory;
++   struct vkr_device *display_owner;
++   VkDeviceMemory display_memory; /* dedicated backing, owned with this image */
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+@@ -31,6 +33,12 @@
+                        VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION,
+                        VkSamplerYcbcrConversion)
+ 
++VkResult
++vkr_image_import_display(struct vkr_context *ctx, const struct pd2_venus_display_import *info, int socket_fd);
++
++bool
++vkr_image_release_display(struct vkr_device *dev, struct vkr_image *image);
++
+ void
+ vkr_context_init_image_dispatch(struct vkr_context *ctx);
+ 
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -397,6 +397,10 @@
+          physical_dev->EXT_metal_objects = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
++      else if (!strcmp(props->extensionName, VKR_DISPLAY_AHB_EXTENSION_NAME))
++         physical_dev->android_hardware_buffer = true;
++      else if (!strcmp(props->extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME))
++         physical_dev->queue_family_foreign = true;
+       else if (!strcmp(props->extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+          physical_dev->EXT_external_memory_host = true;
+ 
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -32,6 +32,8 @@
+    bool EXT_metal_objects;
+ 
+    bool EXT_external_memory_host;
++   bool android_hardware_buffer;
++   bool queue_family_foreign;
+    size_t host_alignment;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -10,6 +10,7 @@
+ #include "venus_hw.h"
+ 
+ #include "vkr_context.h"
++#include "vkr_image.h"
+ 
+ struct vkr_renderer_state {
+    const struct vkr_renderer_callbacks *cbs;
+@@ -210,6 +211,15 @@
+    return true;
+ }
+ 
++int32_t
++vkr_renderer_import_display(uint32_t ctx_id, const struct pd2_venus_display_import *info, int socket_fd)
++{
++   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
++   if (!ctx)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   return vkr_image_import_display(ctx, info, socket_fd);
++}
++
+ bool
+ vkr_renderer_import_resource(uint32_t ctx_id,
+                              uint32_t res_id,
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -12,6 +12,7 @@
+ #include <stdint.h>
+ 
+ #include "virgl_resource.h"
++#include "pd2_venus_display.h"
+ #include "virglrenderer.h"
+ 
+ #define VKR_RENDERER_THREAD_SYNC (1u << 0)
+@@ -64,6 +65,9 @@
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info);
+ 
++int32_t
++vkr_renderer_import_display(uint32_t ctx_id, const struct pd2_venus_display_import *info, int socket_fd);
++
+ bool
+ vkr_renderer_import_resource(uint32_t ctx_id,
+                              uint32_t res_id,
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -52,6 +52,7 @@
+ };
+ 
+ struct virgl_context;
++struct pd2_venus_display_import;
+ 
+ typedef void (*virgl_context_fence_retire)(struct virgl_context *ctx,
+                                            uint32_t ring_idx,
+@@ -81,6 +82,9 @@
+    bool supports_fence_sharing;
+ 
+    void (*destroy)(struct virgl_context *ctx);
++
++   bool (*import_display)(struct virgl_context *ctx, const struct pd2_venus_display_import *info,
++                          int socket_fd, int32_t *result);
+ 
+    void (*attach_resource)(struct virgl_context *ctx,
+                            struct virgl_resource *res);
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1701,6 +1701,14 @@
+    return ctx->submit_cmd(ctx, buffer, (uint32_t)ndw * sizeof(uint32_t));
+ }
+ 
++bool
++virgl_renderer_import_display(uint32_t ctx_id, const struct pd2_venus_display_import *info,
++                              int socket_fd, int32_t *result)
++{
++   struct virgl_context *ctx = virgl_context_lookup(ctx_id);
++   return ctx && ctx->import_display && ctx->import_display(ctx, info, socket_fd, result);
++}
++
+ int virgl_renderer_get_dev_fd(int ctx_id)
+ {
+    struct virgl_context *ctx = virgl_context_lookup(ctx_id);
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -511,6 +511,10 @@
+                            uint32_t num_in_fences);
+ 
+ /* vtest semi-private APIs: */
++struct pd2_venus_display_import;
++VIRGL_EXPORT bool virgl_renderer_import_display(uint32_t ctx_id,
++                                                const struct pd2_venus_display_import *info,
++                                                int socket_fd, int32_t *result);
+ VIRGL_EXPORT int virgl_renderer_attach_fence(int ctx_id, int fence_fd);
+ VIRGL_EXPORT int virgl_renderer_get_fence_fd(uint64_t fence_id);
+ VIRGL_EXPORT int virgl_renderer_get_dev_fd(int ctx_id);
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -76,6 +76,20 @@
+                                          UNUSED int fd_count)
+ {
+    render_state_destroy_resource(ctx->ctx_id, req->destroy_resource.res_id);
++   return true;
++}
++
++static bool
++render_context_dispatch_import_display(struct render_context *ctx,
++                                      const union render_context_op_request *request,
++                                      const int *fds, int fd_count)
++{
++   if (fd_count != 1)
++      return false;
++   int32_t result = render_state_import_display(ctx->ctx_id, &request->import_display.info, fds[0]);
++   if (!render_socket_send_reply(&ctx->socket, &result, sizeof(result)))
++      return false; /* dispatch closes all descriptors on transport failure */
++   close(fds[0]);
+    return true;
+ }
+ 
+@@ -189,6 +203,7 @@
+       RENDER_CONTEXT_DISPATCH(INIT, init, 2),
+       RENDER_CONTEXT_DISPATCH(CREATE_RESOURCE, create_resource, 0),
+       RENDER_CONTEXT_DISPATCH(IMPORT_RESOURCE, import_resource, 1),
++      RENDER_CONTEXT_DISPATCH(IMPORT_DISPLAY, import_display, 1),
+       RENDER_CONTEXT_DISPATCH(DESTROY_RESOURCE, destroy_resource, 0),
+       RENDER_CONTEXT_DISPATCH(SUBMIT_CMD, submit_cmd, 0),
+       RENDER_CONTEXT_DISPATCH(SUBMIT_FENCE, submit_fence, 0),
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ 
+ #include "virgl_resource.h"
++#include "pd2_venus_display.h"
+ 
+ /* this covers the command line options and the socket type */
+ #define RENDER_SERVER_VERSION 0
+@@ -39,6 +40,7 @@
+    RENDER_CONTEXT_OP_DESTROY_RESOURCE,
+    RENDER_CONTEXT_OP_SUBMIT_CMD,
+    RENDER_CONTEXT_OP_SUBMIT_FENCE,
++   RENDER_CONTEXT_OP_IMPORT_DISPLAY,
+ 
+    RENDER_CONTEXT_OP_COUNT,
+ };
+@@ -208,7 +210,15 @@
+    uint32_t seqno;
+ };
+ 
++/* The worker returns one signed VkResult after it has registered the image.
++ * One borrowed AF_UNIX display socket follows this request. */
++struct render_context_op_import_display_request {
++   struct render_context_op_header header;
++   struct pd2_venus_display_import info;
++};
++
+ union render_context_op_request {
++   struct render_context_op_import_display_request import_display;
+    struct render_context_op_header header;
+    struct render_context_op_nop_request nop;
+    struct render_context_op_init_request init;
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -235,6 +235,13 @@
+                                        out_vulkan_info);
+ }
+ 
++int32_t
++render_state_import_display(uint32_t ctx_id, const struct pd2_venus_display_import *info, int socket_fd)
++{
++   SCOPE_LOCK_RENDERER();
++   return vkr_renderer_import_display(ctx_id, info, socket_fd);
++}
++
+ bool
+ render_state_import_resource(uint32_t ctx_id,
+                              uint32_t res_id,
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -43,6 +43,9 @@
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info);
+ 
++int32_t
++render_state_import_display(uint32_t ctx_id, const struct pd2_venus_display_import *info, int socket_fd);
++
+ bool
+ render_state_import_resource(uint32_t ctx_id,
+                              uint32_t res_id,
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -113,6 +113,7 @@
+ int vtest_drm_sync_transfer(uint32_t length_dw);
+ int vtest_resource_export_fd(uint32_t length_dw);
+ int vtest_pd2_resource_import_fd(uint32_t length_dw);
++int vtest_pd2_display_import(uint32_t length_dw);
+ 
+ void vtest_set_max_length(uint32_t length);
+ 
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -355,6 +355,8 @@
+ /* PD2 Launcher: a dma-buf of the client (sent with SCM_RIGHTS after the command) becomes a
+  * HOST3D blob resource attached to the client's context, so that Venus can import it
+  * (VkImportMemoryResourceInfoMESA). Size 0 means the dma-buf's own size. */
++#include "pd2_venus_display.h"
++#define VCMD_PD2_DISPLAY_IMPORT PD2_VENUS_DISPLAY_IMPORT
+ #define VCMD_PD2_RESOURCE_IMPORT_FD 64
+ #define VCMD_PD2_RESOURCE_IMPORT_FD_SIZE 2
+ #define VCMD_PD2_RESOURCE_IMPORT_FD_SIZE_LO 0
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -39,6 +39,7 @@
+ #include "virglrenderer.h"
+ 
+ #include "virgl_context.h"
++#include "vulkan/vulkan_core.h"
+ #include "virgl_fence.h"
+ 
+ #include <sys/uio.h>
+@@ -157,6 +158,7 @@
+    unsigned protocol_version;
+    unsigned capset_id;
+    bool pd2_external_memory;
++   bool pd2_display;
+    bool context_initialized;
+ 
+    struct util_hash_table *resource_table;
+@@ -475,41 +477,52 @@
+ static int
+ vtest_receive_fd(int socket_fd)
+ {
+-   struct cmsghdr *cmsgh;
+-   struct msghdr msgh = { 0 };
+-   char buf[CMSG_SPACE(sizeof(int))], c;
+-   struct iovec iovec;
+-
+-   iovec.iov_base = &c;
+-   iovec.iov_len = sizeof(char);
+-
+-   msgh.msg_name = NULL;
+-   msgh.msg_namelen = 0;
+-   msgh.msg_iov = &iovec;
+-   msgh.msg_iovlen = 1;
+-   msgh.msg_control = buf;
+-   msgh.msg_controllen = sizeof(buf);
+-   msgh.msg_flags = 0;
+-
+-   int size = recvmsg(socket_fd, &msgh, 0);
+-   if (size < 0) {
+-     return report_failure("recvmsg failed", -EINVAL);
+-   }
+-
+-   cmsgh = CMSG_FIRSTHDR(&msgh);
+-   if (!cmsgh) {
+-     return report_failure("No headers available", -EINVAL);
+-   }
+-
+-   if (cmsgh->cmsg_level != SOL_SOCKET) {
+-     return report_failure("invalid cmsg_level", -EINVAL);
+-   }
+-
+-   if (cmsgh->cmsg_type != SCM_RIGHTS) {
+-     return report_failure("invalid cmsg_type", -EINVAL);
+-   }
+-
+-   return *((int *) CMSG_DATA(cmsgh));
++   union {
++      struct cmsghdr align;
++      char buf[CMSG_SPACE(sizeof(int))];
++   } control;
++   char byte;
++   struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
++   struct msghdr msg = {
++      .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.buf, .msg_controllen = sizeof(control.buf),
++   };
++   int flags = 0;
++#ifdef MSG_CMSG_CLOEXEC
++   flags = MSG_CMSG_CLOEXEC;
++#endif
++   ssize_t len;
++   do {
++      len = recvmsg(socket_fd, &msg, flags);
++   } while (len < 0 && errno == EINTR);
++   if (len != 1)
++      return -EINVAL;
++
++   int fd = -1;
++   bool valid = !(msg.msg_flags & MSG_CTRUNC);
++   for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
++      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) {
++         valid = false;
++         continue;
++      }
++      size_t bytes = c->cmsg_len - CMSG_LEN(0);
++      if (bytes != sizeof(int))
++         valid = false;
++      for (size_t i = 0; i < bytes / sizeof(int); i++) {
++         int received;
++         memcpy(&received, CMSG_DATA(c) + i * sizeof(received), sizeof(received));
++         if (fd < 0)
++            fd = received;
++         else {
++            close(received);
++            valid = false;
++         }
++      }
++   }
++   if (!valid && fd >= 0) {
++      close(fd);
++      fd = -1;
++   }
++   return fd;
+ }
+ 
+ int vtest_buf_read(struct vtest_input *input, void *buf, int size)
+@@ -728,6 +741,7 @@
+    ctx->protocol_version = 0;
+    ctx->capset_id = 0;
+    ctx->pd2_external_memory = false;
++   ctx->pd2_display = false;
+    ctx->context_initialized = false;
+ 
+    return ctx;
+@@ -961,6 +975,19 @@
+    resp[1] = 0;
+ 
+    switch (param) {
++#if defined(ENABLE_VENUS) && (defined(__ANDROID__) || defined(VKR_TEST_ANDROID_DISPLAY))
++   case PD2_VENUS_DISPLAY_PARAM:
++      if (ctx->capset_id != VIRTGPU_DRM_CAPSET_VENUS || !ctx->context_initialized)
++         break;
++#ifdef VKR_TEST_ANDROID_DISPLAY
++      if (!getenv("PD2_TEST_ANDROID_DISPLAY") || strcmp(getenv("PD2_TEST_ANDROID_DISPLAY"), "1"))
++         break;
++#endif
++      resp[0] = true;
++      resp[1] = PD2_VENUS_DISPLAY_VERSION;
++      ctx->pd2_display = true;
++      break;
++#endif
+ #if (defined(__ANDROID__) || defined(VKR_TEST_ANDROID_MEMORY)) && defined(ENABLE_VENUS)
+    case VCMD_PARAM_PD2_EXTERNAL_MEMORY:
+       if (ctx->capset_id == VIRTGPU_DRM_CAPSET_VENUS) {
+@@ -3147,6 +3174,26 @@
+    return ret < 0 ? ret : 0;
+ }
+ 
++int vtest_pd2_display_import(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   struct pd2_venus_display_import info;
++   if (length_dw != sizeof(info) / sizeof(uint32_t) ||
++       ctx->input->read(ctx->input, &info, sizeof(info)) != sizeof(info))
++      return -EINVAL;
++   int fd = vtest_receive_fd(ctx->input->data.fd);
++   if (fd < 0)
++      return -EINVAL;
++
++   int32_t result = VK_ERROR_FEATURE_NOT_PRESENT;
++   if (ctx->pd2_display &&
++       !virgl_renderer_import_display(ctx->ctx_id, &info, fd, &result))
++      result = VK_ERROR_INITIALIZATION_FAILED;
++   close(fd);
++   uint32_t response[] = { 1, PD2_VENUS_DISPLAY_IMPORT, (uint32_t)result };
++   return vtest_block_write(ctx->out_fd, response, sizeof(response)) < 0 ? -EIO : 0;
++}
++
+ void vtest_set_max_length(uint32_t length)
+ {
+    renderer.max_length = length;
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -731,6 +731,7 @@
+ #endif /* ENABLE_DRM */
+    HANDLER(RESOURCE_EXPORT_FD,          resource_export_fd,        true   ),
+    HANDLER(PD2_RESOURCE_IMPORT_FD,      pd2_resource_import_fd,    true   ),
++   HANDLER(PD2_DISPLAY_IMPORT,          pd2_display_import,        true   ),
+ };
+ 
+ static int vtest_client_dispatch_commands(struct vtest_client *client)

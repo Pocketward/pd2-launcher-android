@@ -1,0 +1,546 @@
+Subject: [PATCH] Venus vtest: handle blob rejection and transport loss
+
+The Android vtest renderer can reject a blob without disconnecting. A
+negotiated zero resource ID completes the response without an ancillary
+descriptor. Keep the socket usable after this allocation failure. On EOF
+or malformed replies and descriptors, mark the transport lost and return
+an error to the caller. Limit the mandatory peer ABI to the launcher route.
+---
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -20,6 +20,7 @@
+ #include "util/os_file.h"
+ #include "util/os_misc.h"
+ #include "util/sparse_array.h"
++#include "util/u_debug.h"
+ #include "util/u_process.h"
+ #include "vtest/vtest_protocol.h"
+ 
+@@ -53,6 +54,8 @@ struct vtest {
+ 
+    mtx_t sock_mutex;
+    int sock_fd;
++   /* Protected by sock_mutex once the renderer is initialized. */
++   bool socket_lost;
+ 
+    uint32_t protocol_version;
+    uint32_t max_timeline_count;
+@@ -102,71 +105,121 @@ vtest_connect_socket(struct vn_instance
+    return sock;
+ }
+ 
+-static void
++static bool
++vtest_lose_socket(struct vtest *vtest, const char *operation, int error)
++{
++   if (!vtest->socket_lost) {
++      vn_log(vtest->instance, "vtest %s failed: %s", operation, strerror(error));
++      vtest->socket_lost = true;
++      shutdown(vtest->sock_fd, SHUT_RDWR);
++   }
++   return false;
++}
++
++static bool
+ vtest_read(struct vtest *vtest, void *buf, size_t size)
+ {
+    char *ptr = buf;
+-   do {
++   if (vtest->socket_lost)
++      return false;
++   while (size) {
+       const ssize_t ret = read(vtest->sock_fd, ptr, size);
+-      if (unlikely(ret < 0)) {
+-         vn_log(vtest->instance,
+-                "lost connection to rendering server on %zu read %zi %d",
+-                size, ret, errno);
+-         abort();
+-      }
+-
++      if (ret < 0 && errno == EINTR)
++         continue;
++      if (ret <= 0)
++         return vtest_lose_socket(vtest, "read", ret ? errno : EPIPE);
+       ptr += ret;
+       size -= ret;
+-   } while (size);
++   }
++   return true;
++}
++
++static bool
++vtest_read_reply(struct vtest *vtest, uint32_t cmd, void *data, size_t size)
++{
++   uint32_t hdr[VTEST_HDR_SIZE];
++   if (!vtest_read(vtest, hdr, sizeof(hdr)))
++      return false;
++   if (hdr[VTEST_CMD_ID] != cmd || hdr[VTEST_CMD_LEN] != size / sizeof(uint32_t))
++      return vtest_lose_socket(vtest, "reply header", EPROTO);
++   return vtest_read(vtest, data, size);
+ }
+ 
+ static int
+ vtest_receive_fd(struct vtest *vtest)
+ {
+-   char cmsg_buf[CMSG_SPACE(sizeof(int))];
+-   char dummy;
+-   struct msghdr msg = {
+-      .msg_iov =
+-         &(struct iovec){
+-            .iov_base = &dummy,
+-            .iov_len = sizeof(dummy),
+-         },
+-      .msg_iovlen = 1,
+-      .msg_control = cmsg_buf,
+-      .msg_controllen = sizeof(cmsg_buf),
+-   };
++   union {
++      struct cmsghdr align;
++      char buf[CMSG_SPACE(sizeof(int))];
++   } control;
++   char byte;
++   struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
++   struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
++                         .msg_control = control.buf };
++   if (vtest->socket_lost)
++      return -1;
+ 
+-   if (recvmsg(vtest->sock_fd, &msg, 0) < 0) {
+-      vn_log(vtest->instance, "recvmsg failed: %s", strerror(errno));
+-      abort();
++   ssize_t ret;
++   do {
++      msg.msg_controllen = sizeof(control.buf);
++      ret = recvmsg(vtest->sock_fd, &msg, MSG_CMSG_CLOEXEC);
++   } while (ret < 0 && errno == EINTR);
++   if (ret != 1) {
++      vtest_lose_socket(vtest, "receive fd", ret < 0 ? errno : EPIPE);
++      return -1;
+    }
+ 
+-   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+-   if (!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+-       cmsg->cmsg_type != SCM_RIGHTS) {
+-      vn_log(vtest->instance, "invalid cmsghdr");
+-      abort();
++   /* Even a truncated SCM_RIGHTS message can install descriptors. Keep
++    * exactly one, or close every descriptor delivered on this byte.
++    */
++   int fd = -1;
++   bool valid = !(msg.msg_flags & MSG_CTRUNC);
++   for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
++      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
++         valid = false;
++         continue;
++      }
++      if (c->cmsg_len < CMSG_LEN(0)) {
++         valid = false;
++         break;
++      }
++      const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++      for (size_t i = 0; i < count; i++) {
++         int received;
++         memcpy(&received, CMSG_DATA(c) + i * sizeof(int), sizeof(received));
++         if (fd < 0)
++            fd = received;
++         else {
++            close(received);
++            valid = false;
++         }
++      }
+    }
+-
+-   return *((int *)CMSG_DATA(cmsg));
++   if (valid && fd >= 0)
++      return fd;
++   if (fd >= 0)
++      close(fd);
++   vtest_lose_socket(vtest, "fd control message", EPROTO);
++   return -1;
+ }
+ 
+ static void
+ vtest_write(struct vtest *vtest, const void *buf, size_t size)
+ {
+    const char *ptr = buf;
+-   do {
+-      const ssize_t ret = write(vtest->sock_fd, ptr, size);
+-      if (unlikely(ret < 0)) {
+-         vn_log(vtest->instance,
+-                "lost connection to rendering server on %zu write %zi %d",
+-                size, ret, errno);
+-         abort();
++   if (vtest->socket_lost)
++      return;
++   while (size) {
++      const ssize_t ret = send(vtest->sock_fd, ptr, size, MSG_NOSIGNAL);
++      if (ret < 0 && errno == EINTR)
++         continue;
++      if (ret <= 0) {
++         vtest_lose_socket(vtest, "write", ret ? errno : EPIPE);
++         return;
+       }
+-
+       ptr += ret;
+       size -= ret;
+-   } while (size);
++   }
+ }
+ 
+ static void
+@@ -204,19 +257,19 @@ vtest_vcmd_ping_protocol_version(struct
+    vtest_write(vtest, vcmd_busy_wait, sizeof(vcmd_busy_wait));
+ 
+    uint32_t dummy;
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   if (vtest_hdr[VTEST_CMD_ID] == VCMD_PING_PROTOCOL_VERSION) {
+-      /* consume the dummy busy wait result */
+-      vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-      assert(vtest_hdr[VTEST_CMD_ID] == VCMD_RESOURCE_BUSY_WAIT);
+-      vtest_read(vtest, &dummy, sizeof(dummy));
+-      return true;
+-   } else {
+-      /* no ping protocol version support */
+-      assert(vtest_hdr[VTEST_CMD_ID] == VCMD_RESOURCE_BUSY_WAIT);
+-      vtest_read(vtest, &dummy, sizeof(dummy));
++   if (!vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr)))
+       return false;
+-   }
++   if (vtest_hdr[VTEST_CMD_ID] == VCMD_PING_PROTOCOL_VERSION &&
++       vtest_hdr[VTEST_CMD_LEN] == 0)
++      return vtest_read_reply(vtest, VCMD_RESOURCE_BUSY_WAIT, &dummy, sizeof(dummy));
++
++   /* Older servers reply only to the dummy busy wait. */
++   if (vtest_hdr[VTEST_CMD_ID] == VCMD_RESOURCE_BUSY_WAIT &&
++       vtest_hdr[VTEST_CMD_LEN] == 1)
++      vtest_read(vtest, &dummy, sizeof(dummy));
++   else
++      vtest_lose_socket(vtest, "version reply", EPROTO);
++   return false;
+ }
+ 
+ static uint32_t
+@@ -232,11 +285,9 @@ vtest_vcmd_protocol_version(struct vtest
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, vcmd_protocol_version, sizeof(vcmd_protocol_version));
+ 
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == VCMD_PROTOCOL_VERSION_SIZE);
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_PROTOCOL_VERSION);
+-   vtest_read(vtest, vcmd_protocol_version, sizeof(vcmd_protocol_version));
+-
++   if (!vtest_read_reply(vtest, VCMD_PROTOCOL_VERSION, vcmd_protocol_version,
++                         sizeof(vcmd_protocol_version)))
++      return 0;
+    return vcmd_protocol_version[VCMD_PROTOCOL_VERSION_VERSION];
+ }
+ 
+@@ -252,12 +303,9 @@ vtest_vcmd_get_param(struct vtest *vtest
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, vcmd_get_param, sizeof(vcmd_get_param));
+ 
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == 2);
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_GET_PARAM);
+-
+    uint32_t resp[2];
+-   vtest_read(vtest, resp, sizeof(resp));
++   if (!vtest_read_reply(vtest, VCMD_GET_PARAM, resp, sizeof(resp)))
++      return 0;
+ 
+    return resp[0] ? resp[1] : 0;
+ }
+@@ -279,26 +327,36 @@ vtest_vcmd_get_capset(struct vtest *vtes
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, vcmd_get_capset, sizeof(vcmd_get_capset));
+ 
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_GET_CAPSET);
++   if (!vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr)))
++      return false;
++   if (vtest_hdr[VTEST_CMD_ID] != VCMD_GET_CAPSET || !vtest_hdr[VTEST_CMD_LEN])
++      return vtest_lose_socket(vtest, "capset reply", EPROTO);
+ 
+    uint32_t valid;
+-   vtest_read(vtest, &valid, sizeof(valid));
+-   if (!valid)
++   if (!vtest_read(vtest, &valid, sizeof(valid)))
++      return false;
++   if (!valid) {
++      /* An unsupported capset has no payload after the valid word. */
++      if (vtest_hdr[VTEST_CMD_LEN] != 1)
++         vtest_lose_socket(vtest, "invalid capset size", EPROTO);
+       return false;
++   }
+ 
+-   size_t read_size = (vtest_hdr[VTEST_CMD_LEN] - 1) * 4;
++   uint64_t read_size = ((uint64_t)vtest_hdr[VTEST_CMD_LEN] - 1) * 4;
+    if (capset_size >= read_size) {
+-      vtest_read(vtest, capset, read_size);
++      if (!vtest_read(vtest, capset, read_size))
++         return false;
+       memset((char *)capset + read_size, 0, capset_size - read_size);
+    } else {
+-      vtest_read(vtest, capset, capset_size);
++      if (!vtest_read(vtest, capset, capset_size))
++         return false;
+ 
+       char temp[256];
+       read_size -= capset_size;
+       while (read_size) {
+          const size_t temp_size = MIN2(read_size, ARRAY_SIZE(temp));
+-         vtest_read(vtest, temp, temp_size);
++         if (!vtest_read(vtest, temp, temp_size))
++            return false;
+          read_size -= temp_size;
+       }
+    }
+@@ -345,16 +403,18 @@ vtest_vcmd_resource_create_blob(struct v
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, vcmd_res_create_blob, sizeof(vcmd_res_create_blob));
+ 
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == 1);
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_RESOURCE_CREATE_BLOB);
+-
+    uint32_t res_id;
+-   vtest_read(vtest, &res_id, sizeof(res_id));
+-
++   *res_fd = -1;
++   if (!vtest_read_reply(vtest, VCMD_RESOURCE_CREATE_BLOB, &res_id, sizeof(res_id)))
++      return 0;
++   if (!res_id) {
++      /* Negotiated allocation failure is id 0 with no SCM_RIGHTS byte. */
++      if (!vtest->base.info.has_external_memory_types)
++         vtest_lose_socket(vtest, "unexpected null blob", EPROTO);
++      return 0;
++   }
+    *res_fd = vtest_receive_fd(vtest);
+-
+-   return res_id;
++   return *res_fd >= 0 ? res_id : 0;
+ }
+ 
+ /* PD2 Launcher: sends [fd] with SCM_RIGHTS (and one byte), as the server's
+@@ -381,14 +441,14 @@ vtest_send_fd(struct vtest *vtest, int f
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+ 
++   if (vtest->socket_lost)
++      return;
+    ssize_t sent;
+    do {
+-      sent = sendmsg(vtest->sock_fd, &msg, 0);
++      sent = sendmsg(vtest->sock_fd, &msg, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+-   if (sent < 0) {
+-      vn_log(vtest->instance, "sendmsg failed: %s", strerror(errno));
+-      abort();
+-   }
++   if (sent != 1)
++      vtest_lose_socket(vtest, "send fd", sent < 0 ? errno : EPIPE);
+ }
+ 
+ /* PD2 Launcher: the dma-buf [fd] as a resource of our context; 0 when the server refuses it. */
+@@ -407,12 +467,9 @@ vtest_vcmd_pd2_resource_import_fd(struct
+    vtest_write(vtest, vcmd_import, sizeof(vcmd_import));
+    vtest_send_fd(vtest, fd);
+ 
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == 1);
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_PD2_RESOURCE_IMPORT_FD);
+-
+    uint32_t res_id;
+-   vtest_read(vtest, &res_id, sizeof(res_id));
++   if (!vtest_read_reply(vtest, VCMD_PD2_RESOURCE_IMPORT_FD, &res_id, sizeof(res_id)))
++      return 0;
+ 
+    return res_id;
+ }
+@@ -447,12 +504,9 @@ vtest_vcmd_sync_create(struct vtest *vte
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, vcmd_sync_create, sizeof(vcmd_sync_create));
+ 
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == 1);
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_SYNC_CREATE);
+-
+    uint32_t sync_id;
+-   vtest_read(vtest, &sync_id, sizeof(sync_id));
++   if (!vtest_read_reply(vtest, VCMD_SYNC_CREATE, &sync_id, sizeof(sync_id)))
++      return 0;
+ 
+    return sync_id;
+ }
+@@ -485,12 +539,9 @@ vtest_vcmd_sync_read(struct vtest *vtest
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, vcmd_sync_read, sizeof(vcmd_sync_read));
+ 
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == 2);
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_SYNC_READ);
+-
+    uint64_t val;
+-   vtest_read(vtest, &val, sizeof(val));
++   if (!vtest_read_reply(vtest, VCMD_SYNC_READ, &val, sizeof(val)))
++      return 0;
+ 
+    return val;
+ }
+@@ -541,9 +592,8 @@ vtest_vcmd_sync_wait(struct vtest *vtest
+       vtest_write(vtest, sync, sizeof(sync));
+    }
+ 
+-   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == 0);
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_SYNC_WAIT);
++   if (!vtest_read_reply(vtest, VCMD_SYNC_WAIT, NULL, 0))
++      return -1;
+ 
+    return vtest_receive_fd(vtest);
+ }
+@@ -611,9 +661,10 @@ vtest_sync_write(struct vn_renderer *ren
+ 
+    mtx_lock(&vtest->sock_mutex);
+    vtest_vcmd_sync_write(vtest, sync->base.sync_id, val);
++   const bool lost = vtest->socket_lost;
+    mtx_unlock(&vtest->sock_mutex);
+ 
+-   return VK_SUCCESS;
++   return lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -626,9 +677,10 @@ vtest_sync_read(struct vn_renderer *rend
+ 
+    mtx_lock(&vtest->sock_mutex);
+    *val = vtest_vcmd_sync_read(vtest, sync->base.sync_id);
++   const bool lost = vtest->socket_lost;
+    mtx_unlock(&vtest->sock_mutex);
+ 
+-   return VK_SUCCESS;
++   return lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -667,6 +719,10 @@ vtest_sync_create(struct vn_renderer *re
+    sync->base.sync_id = vtest_vcmd_sync_create(vtest, initial_val);
+    mtx_unlock(&vtest->sock_mutex);
+ 
++   if (!sync->base.sync_id) {
++      free(sync);
++      return VK_ERROR_DEVICE_LOST;
++   }
+    *out_sync = &sync->base;
+    return VK_SUCCESS;
+ }
+@@ -701,10 +757,9 @@ vtest_bo_map(struct vn_renderer *rendere
+ 
+    /* not thread-safe but is fine */
+    if (!bo->base.mmap_ptr && mappable) {
+-      /* We wrongly assume that mmap(dma_buf) and vkMapMemory(VkDeviceMemory)
+-       * are equivalent when the blob type is VCMD_BLOB_TYPE_HOST3D.  While we
+-       * check for VCMD_PARAM_HOST_COHERENT_DMABUF_BLOB, we know vtest can
+-       * lie.
++      /* Negotiated Android vtest maps a shared-memory fd for its coherent
++       * host-visible types. Legacy vtest assumes the dma-buf CPU mapping and
++       * the renderer mapping have compatible cache behavior.
+        */
+       void *ptr =
+          mmap(placed_addr, bo->base.mmap_size, PROT_READ | PROT_WRITE,
+@@ -787,8 +842,10 @@ vtest_bo_create_from_device_memory(
+    int res_fd;
+    uint32_t res_id = vtest_vcmd_resource_create_blob(
+       vtest, VCMD_BLOB_TYPE_HOST3D, blob_flags, size, mem_id, &res_fd);
+-   assert(res_id > 0 && res_fd >= 0);
++   const bool lost = vtest->socket_lost;
+    mtx_unlock(&vtest->sock_mutex);
++   if (!res_id)
++      return lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+    struct vtest_bo *bo = util_sparse_array_get(&vtest->bo_array, res_id);
+    *bo = (struct vtest_bo){
+@@ -832,10 +889,11 @@ vtest_bo_create_from_dma_buf(struct vn_r
+    mtx_lock(&vtest->sock_mutex);
+    const uint32_t res_id =
+       vtest_vcmd_pd2_resource_import_fd(vtest, fd, (uint64_t)fd_size);
++   const bool lost = vtest->socket_lost;
+    mtx_unlock(&vtest->sock_mutex);
+    if (!res_id) {
+       close(res_fd);
+-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      return lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+ 
+    struct vtest_bo *bo = util_sparse_array_get(&vtest->bo_array, res_id);
+@@ -897,8 +955,9 @@ vtest_shmem_create(struct vn_renderer *r
+    uint32_t res_id = vtest_vcmd_resource_create_blob(
+       vtest, vtest->shmem_blob_mem, VCMD_BLOB_FLAG_MAPPABLE, size, 0,
+       &res_fd);
+-   assert(res_id > 0 && res_fd >= 0);
+    mtx_unlock(&vtest->sock_mutex);
++   if (!res_id)
++      return NULL;
+ 
+    void *ptr =
+       mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, res_fd, 0);
+@@ -969,6 +1028,8 @@ vtest_wait(struct vn_renderer *renderer,
+                            wait->sync_values, wait->sync_count);
+    mtx_unlock(&vtest->sock_mutex);
+ 
++   if (fd < 0)
++      return VK_ERROR_DEVICE_LOST;
+    VkResult result = sync_wait_poll(fd, poll_timeout);
+    close(fd);
+ 
+@@ -983,13 +1044,14 @@ vtest_submit(struct vn_renderer *rendere
+ 
+    mtx_lock(&vtest->sock_mutex);
+    vtest_vcmd_submit_cmd2(vtest, batch);
++   const bool lost = vtest->socket_lost;
+    mtx_unlock(&vtest->sock_mutex);
+ 
+-   return VK_SUCCESS;
++   return lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+ }
+ 
+-static void
+-vtest_init_renderer_info(struct vtest *vtest)
++static bool
++vtest_init_renderer_info(struct vtest *vtest, bool require_external_memory)
+ {
+    struct vn_renderer_info *info = &vtest->base.info;
+ 
+@@ -999,6 +1061,12 @@ vtest_init_renderer_info(struct vtest *v
+    info->has_dma_buf_import = vtest->has_import_fd;
+    info->has_external_memory_types =
+       vtest_vcmd_get_param(vtest, VCMD_PARAM_PD2_EXTERNAL_MEMORY) == 1;
++   if (vtest->socket_lost)
++      return false;
++   if (require_external_memory && !info->has_external_memory_types) {
++      vn_log(vtest->instance, "vtest renderer does not support the required Android shared memory ABI");
++      return false;
++   }
+    info->has_external_sync = false;
+    info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
+    info->has_implicit_fencing = false;
+@@ -1022,6 +1090,7 @@ vtest_init_renderer_info(struct vtest *v
+ 
+    assert(capset->supports_multiple_timelines);
+    info->max_timeline_count = vtest->max_timeline_count;
++   return true;
+ }
+ 
+ static void
+@@ -1140,7 +1209,10 @@ vtest_init(struct vtest *vtest)
+ 
+    vtest_vcmd_context_init(vtest, vtest->capset.id);
+ 
+-   vtest_init_renderer_info(vtest);
++   const bool require_external_memory =
++      debug_get_bool_option("MESA_VN_REQUIRE_PD2_EXTERNAL_MEMORY", false);
++   if (!vtest_init_renderer_info(vtest, require_external_memory))
++      return VK_ERROR_INITIALIZATION_FAILED;
+ 
+    vtest->base.ops.destroy = vtest_destroy;
+    vtest->base.ops.submit = vtest_submit;

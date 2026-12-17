@@ -81,7 +81,7 @@ The app has its own graphics driver, the **App driver**, for Adreno and Mali GPU
 |---|---|
 | Adreno 6xx | 605, 608, 610, 612, 613, 615, 616, 618, 619, 620, 621, 623, 630, 640, 642L, 643, 644, 650, 660, 663, 680, 690 |
 | Adreno 7xx | 702, 704, 710, 720, 722, 725, 730, 735, 740, 750, 753, A32 |
-| Adreno 8xx | 810, 829, 830, 840 |
+| Adreno 8xx | 810, 829, 830, 831 (**experimental**, awaiting gameplay confirmation on Snapdragon Reality Elite), 840 |
 | Mali (v10 to v13) | G310, G610, G710, G615, G715, G720, G725, Immortalis-G715, Immortalis-G720, Immortalis-G925 |
 
 The Check screen shows some of these GPUs with a different name: the Adreno 642L and 643 as Adreno 635, and an Immortalis GPU as the Mali GPU of the same type (the Immortalis-G925 as Mali-G725).
@@ -148,13 +148,13 @@ The [FAQ](docs/FAQ.md) answers the common problems. For a different problem, ope
 
 ## How it works
 
-The app sets up Diablo II, Lord of Destruction and Project Diablo 2 the same way the [desktop PD2 Launcher](https://github.com/Pocketward/pd2-launcher) does on Linux, and runs the game on your device's GPU. It needs no Linux container app.
+The app shares its installation engine with PD2 Launcher for Linux and runs the game on your device's GPU. It needs no Linux container app. [PD2 Launcher for Linux](https://github.com/Pocketward/pd2-launcher-linux)
 
 The game runs in Wine 11.0 built for ARM64. Wine runs natively on your device's CPU; Box64's WowBox64 translates only the 32-bit x86 code of the game, the installers and Project Diablo 2's own launcher.
 
 ## Building from source
 
-This repository holds the Android app (`app/`), its engine (`core/`: the PD2 Launcher's Rust crate), the Linux programs and patches it carries (`userland/`) and the game's runtime (`runtime/`: Wine, Box64's WowBox64, the two prefix templates and .NET). The build runs in pinned containers (Podman or Docker); the prefix templates and the engine's identity check also need qemu-user for ARM64 on the host. The build compiles the engine in `core/` without its window, and fetches Wine, Box64, glibc, Mesa, the X server, the Debian packages, .NET and the Visual C++ redist at pinned versions, with the patches in `userland/` and `runtime/` applied on top. See [`docs/BUILDING.md`](docs/BUILDING.md) for the steps and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for how the pieces fit together.
+This repository holds the Android app (`android/app/`), the shared view (`shared/launcher-ui/`), its engine (the PD2 Launcher's Rust crate at the repository root), the Linux programs and patches it carries (`android/userland/`) and the game's runtime (`android/runtime/`: Wine, Box64's WowBox64, the two prefix templates and .NET). The build runs in pinned containers (Podman or Docker); the prefix templates and the engine's identity check also need qemu-user for ARM64 on the host. The build compiles the engine without its window, and fetches Wine, Box64, glibc, Mesa, the X server, the Debian packages, .NET and the Visual C++ redist at pinned versions, with the patches in `android/userland/` and `android/runtime/` applied on top. See [`docs/BUILDING.md`](docs/BUILDING.md) for the steps and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for how the pieces fit together.
 
 ## Disclaimer
 

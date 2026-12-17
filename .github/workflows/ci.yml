@@ -25,6 +25,10 @@ concurrency:
   group: checks-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    working-directory: android
+
 jobs:
   app:
     runs-on: ubuntu-24.04
@@ -47,7 +51,8 @@ jobs:
           path: |
             ~/.cache/pd2-android/gradle/caches
             ~/.cache/pd2-android/gradle/wrapper
-          key: gradle-checks-${{ hashFiles('gradle/verification-metadata.xml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'build.gradle.kts', 'settings.gradle.kts', 'build.sh') }}
+            ~/.cache/pd2-android/gradle/native-shell
+          key: gradle-checks-${{ hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', 'android/build.gradle.kts', 'android/settings.gradle.kts', 'android/build.sh', 'android/nsh/prepare-aar.sh', 'shared/nsh/build-ui.sh') }}
           restore-keys: gradle-checks-
 
       - name: Compile the debug APK and run the lint check

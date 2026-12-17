@@ -1,0 +1,2133 @@
+Subject: [PATCH] Venus: negotiate Android vtest memory per resource and memory type
+
+Import a sealed shared-memory file as VK_EXT_external_memory_host. Qualify
+the exact raw memory type, external resource, binding and shared mapping.
+A persistent raw DMA-BUF map requires DMA_BUF_IOCTL_SYNC for CPU access,
+so keep external DMA images and buffers separate from private CPU mappings.
+Report GPU-only aliases for private allocations and hide ordinary linear
+tiling whose PREINITIALIZED layout cannot accompany external import.
+
+The paired Android vtest client opts in before its first Vulkan command.
+Unsupported hosts return a clear reason during device enumeration.
+
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1299,35 +1299,19 @@
+    if (!ctx)
+       return -EINVAL;
+ 
++   /* Reserve local storage before the worker commits this resource id. */
++   res = virgl_resource_create_from_iov(args->res_handle, args->iovecs, args->num_iovs);
++   if (!res)
++      return -ENOMEM;
+    ret = ctx->get_blob(ctx, args->res_handle, args->blob_id, args->size, args->blob_flags, &blob);
+-   if (ret)
++   if (ret) {
++      virgl_resource_remove(args->res_handle);
+       return ret;
+-
+-   if (blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE) {
+-      assert(!(args->blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
+-      res = virgl_resource_create_from_opaque_handle(ctx, args->res_handle, blob.u.opaque_handle);
+-      if (!res)
+-         return -ENOMEM;
+-   } else if (blob.type != VIRGL_RESOURCE_FD_INVALID) {
+-      res = virgl_resource_create_from_fd(args->res_handle,
+-                                          blob.type,
+-                                          blob.u.fd,
+-                                          args->iovecs,
+-                                          args->num_iovs,
+-                                          &blob.vulkan_info);
+-      if (!res)
+-         return -ENOMEM;
+-   } else {
+-      res = virgl_resource_create_from_pipe(args->res_handle,
+-                                            blob.u.pipe_resource,
+-                                            args->iovecs,
+-                                            args->num_iovs);
+-      if (!res)
+-         return -ENOMEM;
+-   }
+-
+-   res->map_info = blob.map_info;
+-   res->map_size = args->size;
++   }
++
++   assert(blob.type != VIRGL_RESOURCE_OPAQUE_HANDLE ||
++          !(args->blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
++   virgl_resource_set_blob(res, ctx, &blob, args->size);
+ 
+    return 0;
+ }
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -161,29 +161,24 @@
+    return res;
+ }
+ 
+-struct virgl_resource *
+-virgl_resource_create_from_opaque_handle(struct virgl_context *ctx,
+-                                         uint32_t res_id,
+-                                         uint32_t opaque_handle)
+-{
+-   struct virgl_resource *res;
+-
+-   res = virgl_resource_create(res_id);
+-   if (!res)
+-      return NULL;
+-
+-   res->fd_type = VIRGL_RESOURCE_OPAQUE_HANDLE;
+-   res->opaque_handle = opaque_handle;
+-
+-   /* We need the ctx to get an fd from handle (which we don't want to do
+-    * until asked, to avoid file descriptor limits)
+-    *
+-    * Shareable resources should not use OPAQUE_HANDLE, to avoid lifetime
+-    * issues (ie. resource outliving the context which created it).
+-    */
+-   res->opaque_handle_context_id = ctx->ctx_id;
+-
+-   return res;
++void
++virgl_resource_set_blob(struct virgl_resource *res, struct virgl_context *ctx,
++                        const struct virgl_context_blob *blob, uint64_t size)
++{
++   res->fd_type = blob->type;
++   if (blob->type == VIRGL_RESOURCE_OPAQUE_HANDLE) {
++      /* Keep the context id to export a file descriptor on demand. */
++      res->opaque_handle_context_id = ctx->ctx_id;
++      res->opaque_handle = blob->u.opaque_handle;
++   } else if (blob->type == VIRGL_RESOURCE_FD_INVALID) {
++      res->pipe_resource = blob->u.pipe_resource;
++   } else {
++      res->fd = blob->u.fd;
++      if (blob->type == VIRGL_RESOURCE_FD_OPAQUE)
++         res->vulkan_info = blob->vulkan_info;
++   }
++   res->map_info = blob->map_info;
++   res->map_size = size;
+ }
+ 
+ struct virgl_resource *
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -31,6 +31,7 @@
+ struct iovec;
+ struct pipe_resource;
+ struct virgl_context;
++struct virgl_context_blob;
+ 
+ enum virgl_resource_fd_type {
+    VIRGL_RESOURCE_FD_DMABUF,
+@@ -147,10 +148,9 @@
+                               int iov_count,
+                               const struct virgl_resource_vulkan_info *vulkan_info);
+ 
+-struct virgl_resource *
+-virgl_resource_create_from_opaque_handle(struct virgl_context *ctx,
+-                                         uint32_t res_id,
+-                                         uint32_t opaque_handle);
++void
++virgl_resource_set_blob(struct virgl_resource *res, struct virgl_context *ctx,
++                        const struct virgl_context_blob *blob, uint64_t size);
+ 
+ struct virgl_resource *
+ virgl_resource_create_from_iov(uint32_t res_id,
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -24,11 +24,11 @@
+    struct list_head head;
+ };
+ 
+-static inline void
++static inline bool
+ proxy_context_resource_add(struct proxy_context *ctx, uint32_t res_id)
+ {
+    assert(!_mesa_hash_table_search(ctx->resource_table, (void *)(uintptr_t)res_id));
+-   _mesa_hash_table_insert(ctx->resource_table, (void *)(uintptr_t)res_id, NULL);
++   return _mesa_hash_table_insert(ctx->resource_table, (void *)(uintptr_t)res_id, NULL) != NULL;
+ }
+ 
+ static inline bool
+@@ -329,12 +329,29 @@
+ add_required_seals_to_fd(int fd)
+ {
+ #if defined(HAVE_MEMFD_CREATE)
+-   return fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW);
++   const int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW;
++   if (fcntl(fd, F_ADD_SEALS, required) == 0)
++      return 0;
++   /* A renderer host-pointer import must be sealed before Vulkan sees it.
++    * F_SEAL_SEAL makes adding even the same seals fail with EPERM. */
++   const int seals = fcntl(fd, F_GET_SEALS);
++   return seals >= 0 && (seals & required) == required ? 0 : -1;
+ #else
+    // if memfd_create is not available pretend file sealing worked
+    (void)fd;
+    return 0;
+ #endif
++}
++
++static void
++proxy_context_release_worker_resource(struct proxy_context *ctx, uint32_t res_id)
++{
++   const struct render_context_op_destroy_resource_request req = {
++      .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE,
++      .res_id = res_id,
++   };
++   if (!proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
++      proxy_log("failed to detach res %d", res_id);
+ }
+ 
+ static int
+@@ -395,8 +412,9 @@
+    default:
+       break;
+    }
+-   if (!reply_fd_valid) {
+-      proxy_log("invalid fd type %d for blob %" PRIu64, reply.fd_type, blob_id);
++   if (!reply_fd_valid || !proxy_context_resource_add(ctx, res_id)) {
++      proxy_log("failed to accept fd type %d for blob %" PRIu64, reply.fd_type, blob_id);
++      proxy_context_release_worker_resource(ctx, res_id);
+       close(reply_fd);
+       return -1;
+    }
+@@ -407,8 +425,6 @@
+ 
+    if (reply.fd_type == VIRGL_RESOURCE_FD_OPAQUE)
+       blob->vulkan_info = reply.vulkan_info;
+-
+-   proxy_context_resource_add(ctx, res_id);
+ 
+    return 0;
+ }
+@@ -435,13 +451,7 @@
+    if (!proxy_context_resource_find(ctx, res_id))
+       return;
+ 
+-   const struct render_context_op_destroy_resource_request req = {
+-      .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE,
+-      .res_id = res_id,
+-   };
+-   if (!proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
+-      proxy_log("failed to detach res %d", res_id);
+-
++   proxy_context_release_worker_resource(ctx, res_id);
+    proxy_context_resource_remove(ctx, res_id);
+ }
+ 
+@@ -497,13 +507,14 @@
+       .fd_type = res_fd_type,
+       .size = res_size,
+    };
+-   if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
++   if (!proxy_context_resource_add(ctx, res_id)) {
++      proxy_log("failed to track res %d", res_id);
++   } else if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1)) {
++      proxy_context_resource_remove(ctx, res_id);
+       proxy_log("failed to attach res %d", res_id);
+-
++   }
+    if (res_fd >= 0 && close_res_fd)
+       close(res_fd);
+-
+-   proxy_context_resource_add(ctx, res_id);
+ }
+ 
+ static void
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -117,3 +117,9 @@
+ if with_fuzzer
+    subdir('fuzzer')
+ endif
++
++if with_venus
++   test('venus memory contract', executable('test_venus_memory', 'test_venus_memory.c',
++        include_directories : include_directories('../src/venus'),
++        dependencies : [libvirgl_dep, mesa_dep] + venus_dep))
++endif
+--- /dev/null
++++ b/tests/test_venus_memory.c
+@@ -0,0 +1,205 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_android_memory.h"
++#include "vkr_device_memory.h"
++#include "vkr_physical_device.h"
++#include <stdio.h>
++
++static unsigned checks;
++#define CHECK(expr) do { \
++   if (!(expr)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); exit(1); } \
++   ++checks; \
++} while (0)
++
++static const VkMemoryPropertyFlags coherent =
++   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++static VkExternalMemoryProperties host, dma;
++static unsigned host_queries, dma_queries;
++
++static VKAPI_ATTR void VKAPI_CALL
++external_buffer(UNUSED VkPhysicalDevice device, const VkPhysicalDeviceExternalBufferInfo *query,
++                VkExternalBufferProperties *props)
++{
++   CHECK(query->handleType == VKR_HOST_HANDLE || query->handleType == VKR_DMA_HANDLE);
++   if (query->handleType == VKR_HOST_HANDLE) {
++      host_queries++;
++      props->externalMemoryProperties = host;
++   } else {
++      dma_queries++;
++      props->externalMemoryProperties = dma;
++   }
++   const VkBufferUsageFlags2CreateInfo *usage = vkr_find_struct(
++      query->pNext, VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO);
++   if (usage)
++      CHECK(usage->usage == VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT && usage->pNext == NULL);
++}
++
++static void
++test_types(void)
++{
++   const uint32_t masks[] = { 0, 1, 2, 3, 1u << 30, UINT32_MAX };
++   for (int spoof = 0; spoof < 2; spoof++) {
++      struct vkr_physical_device phys = { .mem_type_spoof = spoof };
++      for (size_t m = 0; m < ARRAY_SIZE(masks); m++) {
++         uint32_t bits = vkr_resource_type_bits(&phys, masks[m], true);
++         for (unsigned i = 0; i < VK_MAX_MEMORY_TYPES; i++) {
++            const unsigned raw = spoof && i > 0 ? i - 1 : i;
++            CHECK(!!(bits & (1u << i)) == !!(masks[m] & (1u << raw)));
++         }
++      }
++   }
++
++   struct vkr_physical_device phys = { 0 };
++   VkPhysicalDeviceMemoryProperties *props = &phys.memory_properties;
++   props->memoryTypeCount = 3;
++   props->memoryTypes[0] = (VkMemoryType){ coherent | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0 };
++   props->memoryTypes[1] = (VkMemoryType){ coherent, 1 };
++   props->memoryTypes[2] = (VkMemoryType){ VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1 };
++   const VkPhysicalDeviceMemoryProperties original = *props;
++   for (uint32_t allowed = 0; allowed < 8; allowed++) {
++      *props = original;
++      struct vkr_memory_plan *plan = &phys.memory_plan;
++      vkr_memory_plan_init(plan, props, allowed);
++      uint32_t seen_raw = 0;
++      for (uint32_t i = 0; i < plan->count; i++) {
++         const uint32_t raw = plan->raw[i];
++         CHECK(raw < 3 && props->memoryTypes[i].heapIndex == original.memoryTypes[raw].heapIndex);
++         if (plan->shared & (1u << i)) {
++            CHECK((allowed & (1u << raw)) && raw < 2);
++            CHECK(props->memoryTypes[i].propertyFlags == original.memoryTypes[raw].propertyFlags);
++            seen_raw |= 1u << raw;
++         } else
++            CHECK(!(props->memoryTypes[i].propertyFlags & (coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)));
++         for (uint32_t j = i + 1; j < plan->count; j++) {
++            VkMemoryPropertyFlags a = props->memoryTypes[i].propertyFlags;
++            VkMemoryPropertyFlags b = props->memoryTypes[j].propertyFlags;
++            CHECK(a == b || (a & b) != b);
++         }
++      }
++      CHECK(seen_raw == (allowed & 3));
++      for (uint32_t raw = 0; raw < 8; raw++) {
++         for (unsigned allow_shared = 0; allow_shared < 2; allow_shared++) {
++            uint32_t bits = vkr_resource_type_bits(&phys, raw, allow_shared);
++            for (uint32_t i = 0; i < plan->count; i++)
++               CHECK(!!(bits & (1u << i)) == (!!(raw & (1u << plan->raw[i])) &&
++                      (allow_shared || !(plan->shared & (1u << i)))));
++         }
++      }
++   }
++   struct vkr_resource_memory res = { .shared = true };
++   CHECK(vkr_resource_requirements_valid(&phys, res, 1, true));
++   CHECK(!vkr_resource_requirements_valid(&phys, res, 2, true));
++   CHECK(!vkr_resource_requirements_valid(&phys, res, 0, false));
++   res.explicit_external = true;
++   CHECK(vkr_resource_requirements_valid(&phys, res, 2, true));
++   CHECK(!vkr_resource_requirements_valid(&phys, res, 4, true));
++   res.shared = false;
++   CHECK(!vkr_resource_requirements_valid(&phys, res, 1, true));
++   CHECK(vkr_resource_requirements_valid(&phys, res, 1, false));
++   props->memoryTypeCount = VK_MAX_MEMORY_TYPES;
++   for (unsigned i = 0; i < VK_MAX_MEMORY_TYPES; i++)
++      props->memoryTypes[i] = (VkMemoryType){ coherent, 0 };
++   vkr_memory_plan_init(&phys.memory_plan, props, UINT32_MAX);
++   CHECK(props->memoryTypeCount == VK_MAX_MEMORY_TYPES && !phys.memory_plan.shared);
++}
++
++static void
++test_declarations(void)
++{
++   struct vkr_physical_device phys = {
++      .memory_plan = { .active = true, .shared = 2 },
++      .KHR_external_memory_fd = true, .EXT_external_memory_dma_buf = true,
++   };
++   phys.proc_table.GetPhysicalDeviceExternalBufferProperties = external_buffer;
++   host = (VkExternalMemoryProperties){
++      .compatibleHandleTypes = VKR_HOST_HANDLE | VKR_DMA_HANDLE,
++      .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++   };
++   dma = host;
++   struct vkr_buffer_external_info scratch;
++   VkBufferCreateInfo buffer = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
++   struct vkr_resource_memory res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(res.handles == VKR_HOST_HANDLE && res.shared && !res.explicit_external);
++   CHECK(buffer.pNext == &scratch.external && !scratch.external.pNext);
++   VkBufferUsageFlags2CreateInfo usage = { .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
++                                          .usage = VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT };
++   VkExternalMemoryBufferCreateInfo requested = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .pNext = &usage,
++   };
++   buffer.pNext = &requested;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(res.handles == VKR_HOST_HANDLE && res.shared && !res.explicit_external);
++   CHECK(scratch.external.pNext == &scratch.usage2 && requested.handleTypes == 0);
++   requested.handleTypes = VKR_DMA_HANDLE;
++   buffer.pNext = &requested;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(res.explicit_external && res.shared && res.handles == (VKR_DMA_HANDLE | VKR_HOST_HANDLE));
++   CHECK(host_queries == 3 && dma_queries == 1);
++   phys.EXT_external_memory_dma_buf = false;
++   buffer.pNext = &requested;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(!res.shared && res.handles == VKR_DMA_HANDLE && host_queries == 3 && dma_queries == 1);
++   phys.EXT_external_memory_dma_buf = true;
++   dma.compatibleHandleTypes = VKR_DMA_HANDLE;
++   buffer.pNext = &requested;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(!res.shared && res.explicit_external && buffer.pNext == &requested);
++   dma.compatibleHandleTypes |= VKR_HOST_HANDLE;
++   dma.externalMemoryFeatures |= VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(!res.shared && res.handles == VKR_DMA_HANDLE);
++   dma.externalMemoryFeatures &= ~VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
++   host.externalMemoryFeatures |= VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
++   buffer.pNext = NULL;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(!res.shared && !res.handles && !buffer.pNext);
++   host.externalMemoryFeatures &= ~VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
++   VkBaseInStructure unknown = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pNext = (void *)&requested };
++   buffer.pNext = &unknown;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(!res.shared && res.explicit_external && buffer.pNext == &unknown);
++   requested.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++   buffer.pNext = &requested;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(!res.shared && res.explicit_external && buffer.pNext == &requested);
++   buffer.pNext = NULL;
++   buffer.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
++   res = vkr_buffer_memory_info(&phys, &buffer, &scratch);
++   CHECK(!res.shared && !res.handles);
++
++   VkImageCreateInfo image = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .tiling = VK_IMAGE_TILING_OPTIMAL };
++   res = vkr_image_memory_info(&phys, &image);
++   CHECK(!res.shared && !res.handles && !res.explicit_external);
++   VkExternalMemoryImageCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
++   VkImageDrmFormatModifierExplicitCreateInfoEXT modifier = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .pNext = &external,
++   };
++   image.pNext = &modifier;
++   res = vkr_image_memory_info(&phys, &image);
++   CHECK(!res.shared && !res.handles && !res.explicit_external);
++   external.handleTypes = VKR_DMA_HANDLE;
++   image.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   res = vkr_image_memory_info(&phys, &image);
++   CHECK(!res.shared && res.explicit_external && res.handles == VKR_DMA_HANDLE);
++   CHECK(image.pNext == &modifier && modifier.pNext == &external);
++   struct vkr_device_memory mem = { .import_handle = VKR_HOST_HANDLE };
++   CHECK(!vkr_resource_accepts_memory(&res, &mem));
++   mem.import_handle = VKR_DMA_HANDLE;
++   CHECK(vkr_resource_accepts_memory(&res, &mem));
++   mem.export_handles = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++   CHECK(!vkr_resource_accepts_memory(&res, &mem));
++   VkResult result = VK_INCOMPLETE;
++   VkBindMemoryStatus status = { .sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS, .pResult = &result };
++   vkr_bind_memory_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   CHECK(result == VK_INCOMPLETE);
++   vkr_bind_memory_error(&status, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   CHECK(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
++}
++
++int
++main(void)
++{
++   test_types();
++   test_declarations();
++   printf("%u Venus memory contract checks passed\n", checks);
++   return 0;
++}
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -346,17 +346,25 @@
+       }
+    }
+ 
+-   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
+-                                             NULL)) {
+-      if (res_fd >= 0)
+-         close(res_fd);
+-      close(blob.u.fd);
+-      return false;
+-   }
+-
+-   *out_blob = blob;
+-
+-   return true;
++   if (blob.type == VIRGL_RESOURCE_FD_SHM) {
++      if (res_fd < 0)
++         res_fd = os_dupfd_cloexec(blob.u.fd);
++      if (res_fd >= 0 && vkr_context_import_resource_from_shm(ctx, res_id, blob_size, res_fd)) {
++         /* The guest may retry after the proxy fails to deliver a private
++          * mapping. Each local SHM resource owns its own mapping/fd. */
++         mem->exported = !mem->host.ptr;
++         *out_blob = blob;
++         return true;
++      }
++   } else if (vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd, NULL)) {
++      mem->exported = true;
++      *out_blob = blob;
++      return true;
++   }
++   if (res_fd >= 0)
++      close(res_fd);
++   close(blob.u.fd);
++   return false;
+ }
+ 
+ bool
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -81,6 +81,8 @@
+    'venus/vkr_descriptor_set.c',
+    'venus/vkr_device.c',
+    'venus/vkr_device_memory.c',
++   'venus/vkr_android_memory.c',
++   'venus/vkr_resource_memory.c',
+    'venus/vkr_host_copy.c',
+    'venus/vkr_image.c',
+    'venus/vkr_instance.c',
+--- /dev/null
++++ b/src/venus/vkr_android_memory.c
+@@ -0,0 +1,203 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_android_memory.h"
++#ifdef VKR_HOST_MEMORY_BRIDGE
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "util/anon_file.h"
++#include "vkr_device.h"
++#include "vkr_physical_device.h"
++
++void
++vkr_host_allocation_release(struct vkr_host_allocation *allocation)
++{
++   if (allocation->ptr)
++      munmap(allocation->ptr, allocation->size);
++   if (allocation->fd >= 0)
++      close(allocation->fd);
++}
++
++/* For alignments larger than a page, replace only our own reservation.
++ * F_SEAL_SHRINK keeps a transferred fd from shortening a live Vulkan import. */
++static void *
++vkr_map_host_file(int fd, size_t size, size_t alignment)
++{
++   if (alignment <= (size_t)getpagesize())
++      return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (size > SIZE_MAX - alignment)
++      return MAP_FAILED;
++   size_t total = size + alignment;
++   void *reservation = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++   if (reservation == MAP_FAILED)
++      return MAP_FAILED;
++   uintptr_t base = (uintptr_t)reservation;
++   uintptr_t aligned = (base + alignment - 1) & ~(uintptr_t)(alignment - 1);
++   void *ptr = mmap((void *)aligned, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
++   if (ptr == MAP_FAILED) {
++      munmap(reservation, total);
++      return ptr;
++   }
++   if (base != aligned)
++      munmap(reservation, aligned - base);
++   munmap((void *)(aligned + size), total - (aligned - base) - size);
++   return ptr;
++}
++
++VkResult
++vkr_host_allocation_create(struct vkr_device *dev, VkMemoryAllocateInfo *info,
++                           VkImportMemoryHostPointerInfoEXT *import,
++                           struct vkr_host_allocation *out)
++{
++   *out = (struct vkr_host_allocation){ .fd = -1 };
++   size_t align = dev->physical_device->host_alignment;
++   if (!align || !dev->get_host_properties || !info->allocationSize ||
++       info->allocationSize > SIZE_MAX - (align - 1) ||
++       info->allocationSize > INT64_MAX - (align - 1))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   size_t size = (info->allocationSize + align - 1) & ~(align - 1);
++   int fd = os_create_anonymous_file(size, "venus-host-memory");
++   if (fd < 0)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
++      close(fd);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   void *ptr = vkr_map_host_file(fd, size, align);
++   if (ptr == MAP_FAILED) {
++      close(fd);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   VkMemoryHostPointerPropertiesEXT props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++   };
++   VkResult ret = dev->get_host_properties(dev->base.handle.device, VKR_HOST_HANDLE, ptr, &props);
++   if (ret == VK_SUCCESS && !(props.memoryTypeBits & (1u << info->memoryTypeIndex)))
++      ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   if (ret != VK_SUCCESS) {
++      munmap(ptr, size);
++      close(fd);
++      return ret;
++   }
++   *out = (struct vkr_host_allocation){ .fd = fd, .ptr = ptr, .size = size };
++   *import = (VkImportMemoryHostPointerInfoEXT){
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .pNext = info->pNext,
++      .handleType = VKR_HOST_HANDLE, .pHostPointer = ptr,
++   };
++   info->pNext = import;
++   info->allocationSize = size;
++   return VK_SUCCESS;
++}
++
++static bool
++vkr_probe_host_type(struct vkr_device *dev, uint32_t raw)
++{
++   VkDevice device = dev->base.handle.device;
++   VkBufferCreateInfo ci = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 65536,
++      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   struct vkr_buffer_external_info storage;
++   if (!vkr_buffer_memory_info(dev->physical_device, &ci, &storage).shared)
++      return false;
++   VkBuffer buffer;
++   if (dev->proc_table.CreateBuffer(device, &ci, NULL, &buffer) != VK_SUCCESS)
++      return false;
++   VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
++   VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
++   const VkBufferMemoryRequirementsInfo2 query = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = buffer,
++   };
++   dev->proc_table.GetBufferMemoryRequirements2(device, &query, &req);
++   VkDeviceMemory mem = VK_NULL_HANDLE;
++   struct vkr_host_allocation host = { .fd = -1 };
++   bool ok = !dedicated.requiresDedicatedAllocation &&
++             (req.memoryRequirements.memoryTypeBits & (1u << raw)) &&
++             req.memoryRequirements.size <= 1024u * 1024u &&
++             dev->physical_device->host_alignment <= 1024u * 1024u;
++   if (ok) {
++      VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++         .allocationSize = req.memoryRequirements.size, .memoryTypeIndex = raw };
++      VkImportMemoryHostPointerInfoEXT import;
++      ok = vkr_host_allocation_create(dev, &alloc, &import, &host) == VK_SUCCESS &&
++           dev->proc_table.AllocateMemory(device, &alloc, NULL, &mem) == VK_SUCCESS;
++   }
++   if (ok)
++      ok = dev->proc_table.BindBufferMemory(device, buffer, mem, 0) == VK_SUCCESS;
++   if (ok) {
++      void *mapping;
++      if (dev->proc_table.MapMemory(device, mem, 0, ci.size, 0, &mapping) == VK_SUCCESS) {
++         volatile uint32_t *vulkan = mapping;
++         volatile uint32_t *shared = host.ptr;
++         size_t count = ci.size / sizeof(*shared);
++         for (size_t i = 0; i < count; i++)
++            vulkan[i] = 0x781ab5c3u ^ (0x9e3779b9u * (uint32_t)i);
++         for (size_t i = 0; ok && i < count; i++)
++            ok = vulkan[i] == shared[i];
++         if (ok) {
++            for (size_t i = 0; i < count; i++)
++               shared[i] = 0x1ea67b54u ^ (0x85ebca6bu * (uint32_t)i);
++            for (size_t i = 0; ok && i < count; i++)
++               ok = vulkan[i] == shared[i];
++         }
++         dev->proc_table.UnmapMemory(device, mem);
++      } else
++         ok = false;
++   }
++   dev->proc_table.DestroyBuffer(device, buffer, NULL);
++   if (mem)
++      dev->proc_table.FreeMemory(device, mem, NULL);
++   vkr_host_allocation_release(&host);
++   return ok;
++}
++
++void
++vkr_android_probe_memory(struct vkr_physical_device *phys)
++{
++   uint32_t verified = 0;
++   const char *reason = "VK_EXT_external_memory_host absent";
++   if (phys->EXT_external_memory_host) {
++      VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
++      };
++      VkPhysicalDeviceProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host };
++      phys->proc_table.GetPhysicalDeviceProperties2(phys->base.handle.physical_device, &props);
++      VkDeviceSize align = host.minImportedHostPointerAlignment;
++      if (align && !(align & (align - 1)) && align <= SIZE_MAX) {
++         phys->host_alignment = MAX2((size_t)getpagesize(), (size_t)align);
++         const char *ext[] = { VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, "VK_KHR_portability_subset" };
++         const uint32_t ext_count = phys->KHR_portability_subset ? 2 : 1;
++         const float priority = 0;
++         const VkDeviceQueueCreateInfo queue = {
++            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority,
++         };
++         const VkDeviceCreateInfo ci = {
++            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
++            .enabledExtensionCount = ext_count, .ppEnabledExtensionNames = ext,
++         };
++         struct vkr_device dev = { .physical_device = phys };
++         reason = "could not open Vulkan probe device";
++         if (phys->proc_table.CreateDevice(phys->base.handle.physical_device, &ci, NULL, &dev.base.handle.device) == VK_SUCCESS) {
++            vkr_device_init_proc_table(&dev, phys->api_version, ext, ext_count);
++            dev.get_host_properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)phys->proc_table.GetDeviceProcAddr(
++               dev.base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
++            phys->memory_plan = (struct vkr_memory_plan){ .active = true, .shared = UINT32_MAX };
++            const VkMemoryPropertyFlags needed = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++            reason = "no coherent type imported, bound and mapped the shared transfer buffer";
++            for (uint32_t i = 0; i < phys->memory_properties.memoryTypeCount; ++i)
++               if ((phys->memory_properties.memoryTypes[i].propertyFlags & needed) == needed &&
++                   vkr_probe_host_type(&dev, i))
++                  verified |= 1u << i;
++            dev.proc_table.DestroyDevice(dev.base.handle.device, NULL);
++         }
++      } else
++         reason = "invalid external host-pointer alignment";
++   }
++   vkr_memory_plan_init(&phys->memory_plan, &phys->memory_properties, verified);
++   if (!phys->memory_plan.shared)
++      vkr_log("Venus shared memory unavailable: %s", verified ? "no spare memory type for a shared alias" : reason);
++   else
++      vkr_log("Venus: shared host memory verified, raw types 0x%x", verified);
++}
++#endif
+--- /dev/null
++++ b/src/venus/vkr_android_memory.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_ANDROID_MEMORY_H
++#define VKR_ANDROID_MEMORY_H
++
++#include "vkr_common.h"
++
++#if defined(__ANDROID__) || defined(VKR_TEST_ANDROID_MEMORY)
++#define VKR_HOST_MEMORY_BRIDGE 1
++#endif
++#define VKR_HOST_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
++#define VKR_DMA_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
++
++struct vkr_memory_plan {
++   bool active;
++   uint32_t count;
++   uint32_t raw[VK_MAX_MEMORY_TYPES];
++   uint32_t shared;
++};
++
++struct vkr_buffer_external_info {
++   VkExternalMemoryBufferCreateInfo external;
++   VkBufferUsageFlags2CreateInfo usage2;
++};
++
++struct vkr_resource_memory {
++   VkExternalMemoryHandleTypeFlags handles;
++   bool shared;
++   bool explicit_external;
++};
++
++void vkr_memory_plan_init(struct vkr_memory_plan *plan, VkPhysicalDeviceMemoryProperties *props,
++                          uint32_t verified);
++uint32_t vkr_resource_type_bits(const struct vkr_physical_device *phys, uint32_t raw_bits,
++                                bool shared);
++struct vkr_resource_memory vkr_buffer_memory_info(struct vkr_physical_device *phys,
++                                                   VkBufferCreateInfo *info,
++                                                   struct vkr_buffer_external_info *storage);
++struct vkr_resource_memory vkr_image_memory_info(struct vkr_physical_device *phys,
++                                                  const VkImageCreateInfo *info);
++bool vkr_resource_requirements_valid(const struct vkr_physical_device *phys,
++                                     struct vkr_resource_memory res, uint32_t raw_bits,
++                                     bool needs_shared);
++bool vkr_resource_accepts_memory(const struct vkr_resource_memory *res,
++                                 const struct vkr_device_memory *mem);
++void vkr_bind_memory_error(const void *pnext, VkResult result);
++
++struct vkr_host_allocation {
++   int fd;
++   void *ptr;
++   size_t size;
++};
++
++#ifdef VKR_HOST_MEMORY_BRIDGE
++void vkr_android_probe_memory(struct vkr_physical_device *phys);
++VkResult vkr_host_allocation_create(struct vkr_device *dev, VkMemoryAllocateInfo *info,
++                                    VkImportMemoryHostPointerInfoEXT *import,
++                                    struct vkr_host_allocation *out);
++void vkr_host_allocation_release(struct vkr_host_allocation *allocation);
++#endif
++#endif
+--- /dev/null
++++ b/src/venus/vkr_resource_memory.c
+@@ -0,0 +1,181 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_android_memory.h"
++#include "vkr_device_memory.h"
++#include "vkr_physical_device.h"
++
++void
++vkr_memory_plan_init(struct vkr_memory_plan *plan, VkPhysicalDeviceMemoryProperties *props,
++                     uint32_t verified)
++{
++   const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   const VkPhysicalDeviceMemoryProperties raw = *props;
++   *plan = (struct vkr_memory_plan){ .active = true, .count = raw.memoryTypeCount };
++   bool shared[VK_MAX_MEMORY_TYPES] = { false };
++   for (uint32_t i = 0; i < raw.memoryTypeCount; i++) {
++      plan->raw[i] = i;
++      props->memoryTypes[i].propertyFlags &= ~host;
++   }
++   for (uint32_t i = 0; i < raw.memoryTypeCount && plan->count < VK_MAX_MEMORY_TYPES; i++) {
++      if (!(verified & (1u << i)) || (raw.memoryTypes[i].propertyFlags & coherent) != coherent)
++         continue;
++      const uint32_t n = plan->count++;
++      plan->raw[n] = i;
++      shared[n] = true;
++      props->memoryTypes[n] = raw.memoryTypes[i];
++   }
++   props->memoryTypeCount = plan->count;
++   /* Stable subset order is required by VkPhysicalDeviceMemoryProperties. */
++   for (uint32_t i = 0; i < plan->count; i++) {
++      uint32_t first = i;
++      for (uint32_t j = i + 1; j < plan->count; j++) {
++         VkMemoryPropertyFlags a = props->memoryTypes[first].propertyFlags;
++         VkMemoryPropertyFlags b = props->memoryTypes[j].propertyFlags;
++         if (a != b && (a & b) == b)
++            first = j;
++      }
++      if (first != i) {
++         const VkMemoryType type = props->memoryTypes[first];
++         const uint32_t raw_type = plan->raw[first];
++         const bool visible = shared[first];
++         memmove(props->memoryTypes + i + 1, props->memoryTypes + i, (first - i) * sizeof(type));
++         memmove(plan->raw + i + 1, plan->raw + i, (first - i) * sizeof(raw_type));
++         memmove(shared + i + 1, shared + i, (first - i) * sizeof(visible));
++         props->memoryTypes[i] = type;
++         plan->raw[i] = raw_type;
++         shared[i] = visible;
++      }
++      if (shared[i])
++         plan->shared |= 1u << i;
++   }
++}
++
++uint32_t
++vkr_resource_type_bits(const struct vkr_physical_device *phys, uint32_t raw_bits, bool shared)
++{
++   const struct vkr_memory_plan *plan = &phys->memory_plan;
++   if (!plan->active) {
++      vkr_physical_device_mem_type_spoof(phys, &raw_bits);
++      return raw_bits;
++   }
++   uint32_t bits = 0;
++   for (uint32_t i = 0; i < plan->count; i++)
++      if (raw_bits & (1u << plan->raw[i]))
++         bits |= 1u << i;
++   return shared ? bits : bits & ~plan->shared;
++}
++
++struct vkr_resource_memory
++vkr_buffer_memory_info(struct vkr_physical_device *phys, VkBufferCreateInfo *info,
++                       struct vkr_buffer_external_info *storage)
++{
++   struct vkr_resource_memory res = { 0 };
++   if (!phys->memory_plan.active)
++      return res;
++   const VkExternalMemoryBufferCreateInfo *request =
++      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (request && request->handleTypes) {
++      res.handles = request->handleTypes;
++      res.explicit_external = true;
++      if (res.handles != VKR_DMA_HANDLE || !phys->EXT_external_memory_dma_buf ||
++          !phys->KHR_external_memory_fd)
++         return res;
++   }
++   if (!phys->memory_plan.shared ||
++       (info->flags & (VK_BUFFER_CREATE_PROTECTED_BIT | VK_BUFFER_CREATE_SPARSE_BINDING_BIT)))
++      return res;
++   const VkBufferUsageFlags2CreateInfo *usage2 = NULL;
++   for (const VkBaseInStructure *p = info->pNext; p; p = p->pNext) {
++      if (p->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO)
++         usage2 = (const VkBufferUsageFlags2CreateInfo *)p;
++      else if (p->sType != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
++         return res;
++   }
++   storage->usage2 = (VkBufferUsageFlags2CreateInfo){
++      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
++      .usage = usage2 ? usage2->usage : 0,
++   };
++   const VkPhysicalDeviceExternalBufferInfo query = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
++      .pNext = usage2 ? &storage->usage2 : NULL, .flags = info->flags, .usage = info->usage,
++      .handleType = VKR_HOST_HANDLE,
++   };
++   VkExternalBufferProperties props = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
++   phys->proc_table.GetPhysicalDeviceExternalBufferProperties(phys->base.handle.physical_device,
++                                                              &query, &props);
++   const VkExternalMemoryProperties *external = &props.externalMemoryProperties;
++   if (!(external->compatibleHandleTypes & VKR_HOST_HANDLE) ||
++       !(external->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
++       (external->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT))
++      return res;
++   if (res.explicit_external) {
++      /* The guest requires a mappable memory type even for an ordinary
++       * external buffer. Preserve the requested DMA handle and declare
++       * HOST_ALLOCATION only when the driver allows both on this usage. */
++      VkPhysicalDeviceExternalBufferInfo dma_query = query;
++      dma_query.handleType = VKR_DMA_HANDLE;
++      VkExternalBufferProperties dma = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
++      phys->proc_table.GetPhysicalDeviceExternalBufferProperties(phys->base.handle.physical_device,
++                                                                  &dma_query, &dma);
++      VkExternalMemoryHandleTypeFlags both = VKR_HOST_HANDLE | VKR_DMA_HANDLE;
++      if ((external->compatibleHandleTypes & dma.externalMemoryProperties.compatibleHandleTypes & both) != both ||
++          !(dma.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
++          (dma.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT))
++         return res;
++   }
++   storage->external = (VkExternalMemoryBufferCreateInfo){
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++      .pNext = usage2 ? &storage->usage2 : NULL, .handleTypes = res.handles | VKR_HOST_HANDLE,
++   };
++   info->pNext = &storage->external;
++   res.handles = storage->external.handleTypes;
++   res.shared = true;
++   return res;
++}
++
++struct vkr_resource_memory
++vkr_image_memory_info(struct vkr_physical_device *phys, const VkImageCreateInfo *info)
++{
++   struct vkr_resource_memory res = { 0 };
++   if (phys->memory_plan.active) {
++      const VkExternalMemoryImageCreateInfo *request =
++         vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++      if (request && request->handleTypes) {
++         res.handles = request->handleTypes;
++         res.explicit_external = true;
++      }
++   }
++   return res;
++}
++
++bool
++vkr_resource_requirements_valid(const struct vkr_physical_device *phys,
++                                struct vkr_resource_memory res, uint32_t raw_bits, bool needs_shared)
++{
++   const uint32_t bits = vkr_resource_type_bits(phys, raw_bits, res.shared);
++   bool local = false;
++   for (uint32_t i = 0; i < phys->memory_plan.count; i++)
++      if ((bits & (1u << i)) &&
++          (phys->memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++         local = true;
++   return bits && (res.explicit_external || local) && (!needs_shared || (bits & phys->memory_plan.shared));
++}
++
++bool
++vkr_resource_accepts_memory(const struct vkr_resource_memory *res,
++                            const struct vkr_device_memory *mem)
++{
++   return (!mem->import_handle || (res->handles & mem->import_handle)) &&
++          (!mem->export_handles || (res->handles & mem->export_handles));
++}
++
++void
++vkr_bind_memory_error(const void *pnext, VkResult result)
++{
++   const VkBindMemoryStatus *status = vkr_find_struct(pnext, VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS);
++   if (status && status->pResult)
++      *status->pResult = result;
++}
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -7,37 +7,50 @@
+ 
+ #include "vkr_buffer_gen.h"
+ #include "vkr_physical_device.h"
++#include "vkr_device_memory.h"
+ 
+ static void
+ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateBuffer *args)
+ {
+-   /* XXX If VkExternalMemoryBufferCreateInfo is chained by the app, all is
+-    * good.  If it is not chained, we might still bind an external memory to
+-    * the buffer, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
+-    * memory external.  That is a spec violation.
+-    *
+-    * We could unconditionally chain VkExternalMemoryBufferCreateInfo.  Or we
+-    * could call vkGetPhysicalDeviceExternalBufferProperties and fail
+-    * vkCreateBuffer if the buffer does not support external memory.  But we
+-    * would still end up with spec violation either way, while having a higher
+-    * chance of causing compatibility issues.
+-    *
+-    * In practice, drivers usually ignore VkExternalMemoryBufferCreateInfo, or
+-    * use it to filter out memory types in VkMemoryRequirements that do not
+-    * support external memory.  Binding an external memory to a buffer created
+-    * without VkExternalMemoryBufferCreateInfo usually works.
+-    *
+-    * To formalize this, we are potentially looking for an extension that
+-    * supports exporting memories without making them external.  Because they
+-    * are not external, they can be bound to buffers created without
+-    * VkExternalMemoryBufferCreateInfo.  And because they are not external, we
+-    * need something that is not vkGetPhysicalDeviceExternalBufferProperties
+-    * to determine the exportability.  See
+-    * vkr_physical_device_init_memory_properties as well.
+-    */
+-
+-   vkr_buffer_create_and_add(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_physical_device *phys = dev->physical_device;
++   if (!phys->memory_plan.active) {
++      vkr_buffer_create_and_add(ctx, args);
++      return;
++   }
++   const VkBufferCreateInfo *original = args->pCreateInfo;
++   VkBufferCreateInfo info = *original;
++   struct vkr_buffer_external_info external;
++   struct vkr_resource_memory memory = vkr_buffer_memory_info(phys, &info, &external);
++   const bool needs_shared = !(info.flags & (VK_BUFFER_CREATE_PROTECTED_BIT | VK_BUFFER_CREATE_SPARSE_BINDING_BIT));
++   if (needs_shared && !memory.shared) {
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      return;
++   }
++   args->pCreateInfo = &info;
++   struct vkr_buffer *obj = vkr_buffer_create(ctx, args);
++   args->pCreateInfo = original;
++   if (!obj)
++      return;
++   if (needs_shared || !memory.explicit_external) {
++      VkBufferMemoryRequirementsInfo2 query = {
++         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = obj->base.handle.buffer,
++      };
++      VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
++      VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
++      dev->proc_table.GetBufferMemoryRequirements2(dev->base.handle.device, &query, &req);
++      if ((needs_shared && dedicated.requiresDedicatedAllocation) ||
++          !vkr_resource_requirements_valid(phys, memory, req.memoryRequirements.memoryTypeBits, needs_shared)) {
++         dev->proc_table.DestroyBuffer(dev->base.handle.device, obj->base.handle.buffer, NULL);
++         free(obj);
++         args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         return;
++      }
++   }
++   obj->memory = memory;
++   vkr_device_add_object(ctx, dev, &obj->base);
+ }
+ 
+ static void
+@@ -55,10 +68,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const bool shared = vkr_buffer_from_handle(args->buffer)->memory.shared;
+    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
+    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
+-   vkr_physical_device_mem_type_spoof(dev->physical_device,
+-                                      &args->pMemoryRequirements->memoryTypeBits);
++   args->pMemoryRequirements->memoryTypeBits =
++      vkr_resource_type_bits(dev->physical_device, args->pMemoryRequirements->memoryTypeBits, shared);
+ }
+ 
+ static void
+@@ -69,11 +83,37 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const bool shared = vkr_buffer_from_handle(args->pInfo->buffer)->memory.shared;
+    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
+    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+-   vkr_physical_device_mem_type_spoof(
+-      dev->physical_device,
+-      &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits =
++      vkr_resource_type_bits(dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits, shared);
++}
++
++static bool
++vkr_buffer_can_bind(struct vkr_device *dev, VkBuffer handle, VkDeviceMemory memory,
++                   VkDeviceSize offset, UNUSED const void *pnext)
++{
++   if (!dev->physical_device->memory_plan.active || !memory)
++      return true;
++   struct vkr_buffer *res = vkr_buffer_from_handle(handle);
++   struct vkr_device_memory *mem = vkr_device_memory_from_handle(memory);
++   if (!vkr_resource_accepts_memory(&res->memory, mem))
++      return false;
++   VkBufferMemoryRequirementsInfo2 info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
++      .buffer = res->base.handle.buffer,
++   };
++   VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
++   VkMemoryRequirements2 requirements = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
++   dev->proc_table.GetBufferMemoryRequirements2(dev->base.handle.device, &info, &requirements);
++   if (mem->dedicated_image || (mem->dedicated_buffer && (offset || mem->dedicated_buffer != res->base.id)) ||
++       (dedicated.requiresDedicatedAllocation && !mem->dedicated_buffer))
++      return false;
++   const VkMemoryRequirements *req = &requirements.memoryRequirements;
++   return (req->memoryTypeBits & (1u << mem->memory_type_index)) &&
++          offset <= mem->allocation_size && req->size <= mem->allocation_size - offset &&
++          req->alignment && offset % req->alignment == 0;
+ }
+ 
+ static void
+@@ -83,6 +123,10 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (!vkr_buffer_can_bind(dev, args->buffer, args->memory, args->memoryOffset, NULL)) {
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      return;
++   }
+    vn_replace_vkBindBufferMemory_args_handle(args);
+    args->ret =
+       vk->BindBufferMemory(args->device, args->buffer, args->memory, args->memoryOffset);
+@@ -95,6 +139,49 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->memory_plan.active) {
++      uint32_t i = 0;
++      for (; i < args->bindInfoCount; i++) {
++         const VkBindBufferMemoryInfo *info = &args->pBindInfos[i];
++         if (!vkr_buffer_can_bind(dev, info->buffer, info->memory, info->memoryOffset, info->pNext))
++            break;
++      }
++      if (i < args->bindInfoCount) {
++         STACK_ARRAY(bool, valid, args->bindInfoCount);
++         STACK_ARRAY(VkBindBufferMemoryInfo, accepted, args->bindInfoCount);
++         VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         if (!valid || !accepted) {
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            for (uint32_t j = 0; j < args->bindInfoCount; j++)
++               vkr_bind_memory_error(args->pBindInfos[j].pNext, result);
++         } else {
++            for (uint32_t j = 0; j < args->bindInfoCount; j++) {
++               const VkBindBufferMemoryInfo *info = &args->pBindInfos[j];
++               valid[j] = j < i || vkr_buffer_can_bind(dev, info->buffer, info->memory, info->memoryOffset, info->pNext);
++            }
++            uint32_t count = 0;
++            for (uint32_t j = 0; j < args->bindInfoCount; j++) {
++               if (valid[j])
++                  accepted[count++] = args->pBindInfos[j];
++               else
++                  vkr_bind_memory_error(args->pBindInfos[j].pNext, result);
++            }
++            if (count) {
++               struct vn_command_vkBindBufferMemory2 subset = *args;
++               subset.bindInfoCount = count;
++               subset.pBindInfos = accepted;
++               vn_replace_vkBindBufferMemory2_args_handle(&subset);
++               VkResult native = vk->BindBufferMemory2(subset.device, count, accepted);
++               if (native != VK_SUCCESS)
++                  result = native;
++            }
++         }
++         STACK_ARRAY_FINISH(accepted);
++         STACK_ARRAY_FINISH(valid);
++         args->ret = result;
++         return;
++      }
++   }
+    vn_replace_vkBindBufferMemory2_args_handle(args);
+    args->ret = vk->BindBufferMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+ }
+@@ -144,12 +231,36 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const VkDeviceBufferMemoryRequirements *original = args->pInfo;
++   VkDeviceBufferMemoryRequirements query = *args->pInfo;
++   VkBufferCreateInfo info = *query.pCreateInfo;
++   struct vkr_buffer_external_info external;
++   struct vkr_resource_memory resource = vkr_buffer_memory_info(dev->physical_device, &info, &external);
++   const bool ordinary = !(info.flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT));
++   VkMemoryRequirements2 *output = args->pMemoryRequirements;
++   VkMemoryDedicatedRequirements local = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, .pNext = output->pNext,
++   };
++   VkMemoryDedicatedRequirements *dedicated = vkr_find_struct(output->pNext, local.sType);
++   if (dev->physical_device->memory_plan.active && !dedicated) {
++      output->pNext = &local;
++      dedicated = &local;
++   }
++   query.pCreateInfo = &info;
++   args->pInfo = &query;
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
+-   vkr_physical_device_mem_type_spoof(
+-      dev->physical_device,
+-      &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
++   args->pInfo = original;
++   if (dedicated == &local)
++      output->pNext = local.pNext;
++   const uint32_t raw_bits = output->memoryRequirements.memoryTypeBits;
++   if (dev->physical_device->memory_plan.active &&
++       ((ordinary && dedicated->requiresDedicatedAllocation) ||
++        !vkr_resource_requirements_valid(dev->physical_device, resource, raw_bits, ordinary)))
++      output->memoryRequirements.memoryTypeBits = 0;
++   else
++      output->memoryRequirements.memoryTypeBits = vkr_resource_type_bits(dev->physical_device, raw_bits, resource.shared);
+ }
+ 
+ void
+--- a/src/venus/vkr_buffer.h
++++ b/src/venus/vkr_buffer.h
+@@ -6,10 +6,11 @@
+ #ifndef VKR_BUFFER_H
+ #define VKR_BUFFER_H
+ 
+-#include "vkr_common.h"
++#include "vkr_android_memory.h"
+ 
+ struct vkr_buffer {
+    struct vkr_object base;
++   struct vkr_resource_memory memory;
+ };
+ VKR_DEFINE_OBJECT_CAST(buffer, VK_OBJECT_TYPE_BUFFER, VkBuffer)
+ 
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -7,31 +7,40 @@
+ 
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
++#include "vkr_device_memory.h"
+ 
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+ {
+-   /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
+-    * good.  If it is not chained, we might still bind an external memory to
+-    * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
+-    * memory external.  That is a spec violation.
+-    *
+-    * The discussions in vkr_dispatch_vkCreateBuffer are applicable to both
+-    * buffers and images.  Additionally, drivers usually use
+-    * VkExternalMemoryImageCreateInfo to pick a well-defined image layout for
+-    * interoperability with foreign queues.  However, a well-defined layout
+-    * might not exist for some images.  When it does, it might still require a
+-    * dedicated allocation or might have a degraded performance.
+-    *
+-    * On the other hand, binding an external memory to an image created
+-    * without VkExternalMemoryImageCreateInfo usually works.  Yes, it will
+-    * explode if the external memory is accessed by foreign queues due to the
+-    * lack of a well-defined image layout.  But we never end up in that
+-    * situation because the app does not consider the memory external.
+-    */
+-
+-   vkr_image_create_and_add(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_physical_device *phys = dev->physical_device;
++   if (!phys->memory_plan.active) {
++      vkr_image_create_and_add(ctx, args);
++      return;
++   }
++   const VkImageCreateInfo info = *args->pCreateInfo;
++   struct vkr_resource_memory memory = vkr_image_memory_info(phys, &info);
++   if (info.tiling == VK_IMAGE_TILING_LINEAR) {
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
++   struct vkr_image *obj = vkr_image_create(ctx, args);
++   if (!obj)
++      return;
++   if (!(info.flags & VK_IMAGE_CREATE_DISJOINT_BIT) && !memory.explicit_external) {
++      VkMemoryRequirements req;
++      dev->proc_table.GetImageMemoryRequirements(dev->base.handle.device, obj->base.handle.image, &req);
++      if (!vkr_resource_requirements_valid(phys, memory, req.memoryTypeBits, false)) {
++         dev->proc_table.DestroyImage(dev->base.handle.device, obj->base.handle.image, NULL);
++         free(obj);
++         args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++         return;
++      }
++   }
++   obj->memory = memory;
++   vkr_device_add_object(ctx, dev, &obj->base);
+ }
+ 
+ static void
+@@ -49,10 +58,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const bool shared = vkr_image_from_handle(args->image)->memory.shared;
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
+-   vkr_physical_device_mem_type_spoof(dev->physical_device,
+-                                      &args->pMemoryRequirements->memoryTypeBits);
++   args->pMemoryRequirements->memoryTypeBits =
++      vkr_resource_type_bits(dev->physical_device, args->pMemoryRequirements->memoryTypeBits, shared);
+ }
+ 
+ static void
+@@ -63,11 +73,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const bool shared = vkr_image_from_handle(args->pInfo->image)->memory.shared;
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+-   vkr_physical_device_mem_type_spoof(
+-      dev->physical_device,
+-      &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits =
++      vkr_resource_type_bits(dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits, shared);
+ }
+ 
+ static void
+@@ -98,6 +108,41 @@
+                                          args->pSparseMemoryRequirements);
+ }
+ 
++static bool
++vkr_image_can_bind(struct vkr_device *dev, VkImage handle, VkDeviceMemory memory,
++                   VkDeviceSize offset, const void *pnext)
++{
++   if (!dev->physical_device->memory_plan.active || !memory)
++      return true;
++   struct vkr_image *res = vkr_image_from_handle(handle);
++   struct vkr_device_memory *mem = vkr_device_memory_from_handle(memory);
++   if (!vkr_resource_accepts_memory(&res->memory, mem))
++      return false;
++   VkImageMemoryRequirementsInfo2 info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
++      .image = res->base.handle.image,
++   };
++   const VkBindImagePlaneMemoryInfo *bind_plane = vkr_find_struct(
++      pnext, VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO);
++   VkImagePlaneMemoryRequirementsInfo plane = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO,
++   };
++   if (bind_plane) {
++      plane.planeAspect = bind_plane->planeAspect;
++      info.pNext = &plane;
++   }
++   VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
++   VkMemoryRequirements2 requirements = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
++   dev->proc_table.GetImageMemoryRequirements2(dev->base.handle.device, &info, &requirements);
++   if (mem->dedicated_buffer || (mem->dedicated_image && offset) ||
++       (dedicated.requiresDedicatedAllocation && !mem->dedicated_image))
++      return false;
++   const VkMemoryRequirements *req = &requirements.memoryRequirements;
++   return (req->memoryTypeBits & (1u << mem->memory_type_index)) &&
++          offset <= mem->allocation_size && req->size <= mem->allocation_size - offset &&
++          req->alignment && offset % req->alignment == 0;
++}
++
+ static void
+ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkBindImageMemory *args)
+@@ -105,6 +150,10 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (!vkr_image_can_bind(dev, args->image, args->memory, args->memoryOffset, NULL)) {
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      return;
++   }
+    vn_replace_vkBindImageMemory_args_handle(args);
+    args->ret =
+       vk->BindImageMemory(args->device, args->image, args->memory, args->memoryOffset);
+@@ -117,6 +166,56 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->memory_plan.active) {
++      uint32_t i = 0;
++      for (; i < args->bindInfoCount; i++) {
++         const VkBindImageMemoryInfo *info = &args->pBindInfos[i];
++         if (!vkr_image_can_bind(dev, info->image, info->memory, info->memoryOffset, info->pNext))
++            break;
++      }
++      if (i < args->bindInfoCount) {
++         STACK_ARRAY(bool, valid, args->bindInfoCount);
++         STACK_ARRAY(VkBindImageMemoryInfo, accepted, args->bindInfoCount);
++         VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         if (!valid || !accepted) {
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            for (uint32_t j = 0; j < args->bindInfoCount; j++)
++               vkr_bind_memory_error(args->pBindInfos[j].pNext, result);
++         } else {
++            for (uint32_t j = 0; j < args->bindInfoCount; j++) {
++               const VkBindImageMemoryInfo *info = &args->pBindInfos[j];
++               valid[j] = j < i || vkr_image_can_bind(dev, info->image, info->memory, info->memoryOffset, info->pNext);
++            }
++            for (uint32_t j = 0; j < args->bindInfoCount; j++) {
++               if (valid[j])
++                  continue;
++               for (uint32_t plane = 0; plane < args->bindInfoCount; plane++)
++                  if (args->pBindInfos[plane].image == args->pBindInfos[j].image)
++                     valid[plane] = false;
++            }
++            uint32_t count = 0;
++            for (uint32_t j = 0; j < args->bindInfoCount; j++) {
++               if (valid[j])
++                  accepted[count++] = args->pBindInfos[j];
++               else
++                  vkr_bind_memory_error(args->pBindInfos[j].pNext, result);
++            }
++            if (count) {
++               struct vn_command_vkBindImageMemory2 subset = *args;
++               subset.bindInfoCount = count;
++               subset.pBindInfos = accepted;
++               vn_replace_vkBindImageMemory2_args_handle(&subset);
++               VkResult native = vk->BindImageMemory2(subset.device, count, accepted);
++               if (native != VK_SUCCESS)
++                  result = native;
++            }
++         }
++         STACK_ARRAY_FINISH(accepted);
++         STACK_ARRAY_FINISH(valid);
++         args->ret = result;
++         return;
++      }
++   }
+    vn_replace_vkBindImageMemory2_args_handle(args);
+    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+ }
+@@ -155,6 +254,10 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->memory_plan.active && args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++      args->pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
++      return;
++   }
+    vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
+    vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
+ }
+@@ -224,12 +327,19 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->memory_plan.active && args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++      args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
++      VkMemoryDedicatedRequirements *dedicated = vkr_find_struct(args->pMemoryRequirements->pNext,
++                                                                 VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
++      if (dedicated)
++         dedicated->requiresDedicatedAllocation = dedicated->prefersDedicatedAllocation = VK_FALSE;
++      return;
++   }
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
+-   vkr_physical_device_mem_type_spoof(
+-      dev->physical_device,
+-      &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits =
++      vkr_resource_type_bits(dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits, false);
+ }
+ 
+ static void
+@@ -240,6 +350,10 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->memory_plan.active && args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++      *args->pSparseMemoryRequirementCount = 0;
++      return;
++   }
+    vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageSparseMemoryRequirements(args->device, args->pInfo,
+                                               args->pSparseMemoryRequirementCount,
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -6,10 +6,11 @@
+ #ifndef VKR_IMAGE_H
+ #define VKR_IMAGE_H
+ 
+-#include "vkr_common.h"
++#include "vkr_android_memory.h"
+ 
+ struct vkr_image {
+    struct vkr_object base;
++   struct vkr_resource_memory memory;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -62,7 +62,7 @@
+    return VK_SUCCESS;
+ }
+ 
+-static void
++void
+ vkr_device_init_proc_table(struct vkr_device *dev,
+                            uint32_t api_version,
+                            const char *const *exts,
+@@ -76,6 +76,16 @@
+ 
+    vn_util_init_device_proc_table(dev->base.handle.device, vk->GetDeviceProcAddr,
+                                   api_version, &ext_table, &dev->proc_table);
++}
++
++static bool
++vkr_device_create_info_has_extension(const VkDeviceCreateInfo *info, const char *name)
++{
++   for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
++      if (!strcmp(info->ppEnabledExtensionNames[i], name))
++         return true;
++   }
++   return false;
+ }
+ 
+ static void
+@@ -137,6 +147,9 @@
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
++   const bool add_host = physical_dev->memory_plan.active && physical_dev->EXT_external_memory_host &&
++      !vkr_device_create_info_has_extension(args->pCreateInfo, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
++   ext_count += add_host;
+    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+@@ -160,7 +173,8 @@
+          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
+-
++      if (add_host)
++         exts[ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+    }
+@@ -192,6 +206,10 @@
+       dev->mtl_device =
+          vkr_metal_get_device(dev->base.handle.device, vk->GetDeviceProcAddr);
+ 
++   if (physical_dev->memory_plan.active && physical_dev->EXT_external_memory_host)
++      dev->get_host_properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(
++         dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
++
+    free(exts);
+ 
+    args->ret = vkr_device_create_queues(ctx, dev, args->pCreateInfo->queueCreateInfoCount,
+@@ -224,7 +242,7 @@
+ 
+    assert(vkr_device_should_track_object(obj));
+ 
+-   if (ctx->on_worker_thread) {
++   if (ctx->on_worker_thread || dev->physical_device->memory_plan.active) {
+       switch (obj->type) {
+       case VK_OBJECT_TYPE_SEMAPHORE:
+          vk->DestroySemaphore(device, obj->handle.semaphore, NULL);
+@@ -333,7 +351,7 @@
+       vkr_log("destroying device with valid objects");
+ 
+    /* only wait if on workder thread to prepare for vk obj cleanup */
+-   if (ctx->on_worker_thread) {
++   if (ctx->on_worker_thread || dev->physical_device->memory_plan.active) {
+       VkResult result = vk->DeviceWaitIdle(device);
+       if (result != VK_SUCCESS)
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+@@ -356,7 +374,7 @@
+ 
+    mtx_destroy(&dev->free_sync_mutex);
+ 
+-   if (destroy_vk || ctx->on_worker_thread)
++   if (destroy_vk || ctx->on_worker_thread || dev->physical_device->memory_plan.active)
+       vk->DestroyDevice(device, NULL);
+ 
+    list_del(&dev->base.track_head);
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -28,8 +28,14 @@
+    struct list_head objects;
+ 
+    void *mtl_device;
++
++   PFN_vkGetMemoryHostPointerPropertiesEXT get_host_properties;
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
++
++void
++vkr_device_init_proc_table(struct vkr_device *dev, uint32_t api_version,
++                           const char *const *exts, uint32_t count);
+ 
+ void
+ vkr_context_init_device_dispatch(struct vkr_context *ctx);
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -10,6 +10,8 @@
+ #include "vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_buffer.h"
++#include "vkr_image.h"
+ #include "vkr_metal_helpers.h"
+ #include "vkr_physical_device.h"
+ 
+@@ -294,7 +296,9 @@
+     */
+    const uint32_t property_flags =
+       physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
+-   if (physical_dev->mem_type_spoof && mem_type_index > 0)
++   if (physical_dev->memory_plan.active)
++      alloc_info->memoryTypeIndex = physical_dev->memory_plan.raw[mem_type_index];
++   else if (physical_dev->mem_type_spoof && mem_type_index > 0)
+       alloc_info->memoryTypeIndex = mem_type_index - 1;
+ 
+    uint32_t valid_fd_types = 0;
+@@ -304,6 +308,67 @@
+    VkExportMemoryAllocateInfo local_export_info;
+    VkImportMemoryMetalHandleInfoEXT local_metal_import;
+ 
++   const VkMemoryDedicatedAllocateInfo *dedicated = vkr_find_struct(
++      alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++   struct vkr_buffer *dedicated_buffer = dedicated ? vkr_buffer_from_handle(dedicated->buffer) : NULL;
++   struct vkr_image *dedicated_image = dedicated ? vkr_image_from_handle(dedicated->image) : NULL;
++   const uint64_t dedicated_buffer_id = dedicated_buffer ? dedicated_buffer->base.id : 0;
++   const uint64_t dedicated_image_id = dedicated_image ? dedicated_image->base.id : 0;
++   const bool shared = physical_dev->memory_plan.active && (physical_dev->memory_plan.shared & (1u << mem_type_index));
++   struct vkr_host_allocation host = { .fd = -1 };
++#ifdef VKR_HOST_MEMORY_BRIDGE
++   VkImportMemoryHostPointerInfoEXT host_import;
++   if (physical_dev->memory_plan.active) {
++      const struct vkr_resource_memory *resource = dedicated_buffer ? &dedicated_buffer->memory :
++                                                   dedicated_image ? &dedicated_image->memory : NULL;
++      struct vkr_device_memory proposed = {
++         .import_handle = res_info ? local_import_info.handleType : shared ? VKR_HOST_HANDLE : 0,
++         .export_handles = export_info ? export_info->handleTypes : 0,
++      };
++      if ((shared && (res_info || might_export)) ||
++          (resource && !vkr_resource_accepts_memory(resource, &proposed))) {
++         if (local_import_info.fd >= 0)
++            close(local_import_info.fd);
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++      if (res_info) {
++         VkMemoryFdPropertiesKHR props = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
++         if (local_import_info.handleType != VKR_DMA_HANDLE || !physical_dev->EXT_external_memory_dma_buf ||
++             !dev->proc_table.GetMemoryFdPropertiesKHR ||
++             dev->proc_table.GetMemoryFdPropertiesKHR(dev->base.handle.device, VKR_DMA_HANDLE,
++                                                      local_import_info.fd, &props) != VK_SUCCESS ||
++             !(props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
++            close(local_import_info.fd);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++      }
++      if (shared) {
++         if (dedicated_buffer) {
++            VkMemoryDedicatedRequirements dedication = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
++            VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedication };
++            VkBufferMemoryRequirementsInfo2 query = {
++               .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = dedicated_buffer->base.handle.buffer,
++            };
++            dev->proc_table.GetBufferMemoryRequirements2(dev->base.handle.device, &query, &req);
++            if (dedication.requiresDedicatedAllocation || req.memoryRequirements.size != alloc_info->allocationSize ||
++                !(req.memoryRequirements.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
++               args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++               return;
++            }
++            /* 02806 excludes native host imports with a dedicated buffer.
++             * Track the guest's dedicated identity and offset at bind time. */
++            void *prev = vkr_find_prev_struct(alloc_info, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++            vkr_pnext_set_next(prev, dedicated->pNext);
++         }
++         args->ret = vkr_host_allocation_create(dev, alloc_info, &host_import, &host);
++         if (args->ret != VK_SUCCESS)
++            return;
++         valid_fd_types = 1u << VIRGL_RESOURCE_FD_SHM;
++      }
++   } else
++#endif
+    if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+        * If the client driver is using external memory and requesting dma_buf, without
+@@ -407,6 +472,10 @@
+    }
+ 
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
++#ifdef VKR_HOST_MEMORY_BRIDGE
++   if (!mem)
++      vkr_host_allocation_release(&host);
++#endif
+    if (!mem) {
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
+@@ -419,6 +488,11 @@
+    }
+ 
+    mem->device = dev;
++   mem->host = host;
++   mem->dedicated_buffer = dedicated_buffer_id;
++   mem->dedicated_image = dedicated_image_id;
++   mem->import_handle = res_info ? local_import_info.handleType : shared ? VKR_HOST_HANDLE : 0;
++   mem->export_handles = export_info ? export_info->handleTypes : 0;
+    mem->might_export = might_export;
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+@@ -438,8 +512,10 @@
+    if (!mem)
+       return;
+ 
++   struct vkr_device *dev = mem->device;
++   vkr_device_memory_destroy_driver_handle(dispatch->data, args);
+    vkr_device_memory_release(mem);
+-   vkr_device_memory_destroy_and_remove(dispatch->data, args);
++   vkr_device_remove_object(dispatch->data, dev, &mem->base);
+ }
+ 
+ static void
+@@ -483,7 +559,8 @@
+       return;
+    }
+ 
+-   if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
++   if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF ||
++       !dev->physical_device->EXT_external_memory_dma_buf) {
+       args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       return;
+    }
+@@ -501,7 +578,8 @@
+    if (args->ret != VK_SUCCESS)
+       return;
+ 
+-   vkr_physical_device_mem_type_spoof(dev->physical_device, &mem_fd_props.memoryTypeBits);
++   mem_fd_props.memoryTypeBits = vkr_resource_type_bits(dev->physical_device,
++                                                    mem_fd_props.memoryTypeBits, false);
+    args->pMemoryResourceProperties->memoryTypeBits = mem_fd_props.memoryTypeBits;
+ 
+    VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
+@@ -534,6 +612,9 @@
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++#ifdef VKR_HOST_MEMORY_BRIDGE
++   vkr_host_allocation_release(&mem->host);
++#endif
+    vkr_mtl_shm_free(mem->mtl_shm);
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+@@ -572,8 +653,18 @@
+                                       : VIRGL_RENDERER_MAP_CACHE_WC;
+    }
+ 
++   if (mem->host.ptr) {
++      if (blob_size > mem->host.size ||
++          (blob_flags & (VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE | VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE)))
++         return false;
++      int fd = os_dupfd_cloexec(mem->host.fd);
++      if (fd < 0)
++         return false;
++      *out_blob = (struct virgl_context_blob){ .type = VIRGL_RESOURCE_FD_SHM, .u.fd = fd, .map_info = map_info };
++      return true;
++   }
++
+    if (mem->mtl_shm && mem->mtl_shm->shm_fd >= 0) {
+-      mem->exported = true;
+       *out_blob = (struct virgl_context_blob){
+          .type = VIRGL_RESOURCE_FD_SHM,
+          .u.fd = os_dupfd_cloexec(mem->mtl_shm->shm_fd),
+@@ -658,8 +749,6 @@
+       }
+    }
+ 
+-   mem->exported = true;
+-
+    *out_blob = (struct virgl_context_blob){
+       .type = fd_type,
+       .u.fd = fd,
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -6,7 +6,7 @@
+ #ifndef VKR_DEVICE_MEMORY_H
+ #define VKR_DEVICE_MEMORY_H
+ 
+-#include "vkr_common.h"
++#include "vkr_android_memory.h"
+ 
+ struct gbm_bo;
+ struct vkr_mtl_shm;
+@@ -17,6 +17,12 @@
+    struct vkr_device *device;
+ 
+    bool might_export;
++   VkExternalMemoryHandleTypeFlagBits import_handle;
++   VkExternalMemoryHandleTypeFlags export_handles;
++   struct vkr_host_allocation host;
++   uint64_t dedicated_buffer;
++   uint64_t dedicated_image;
++
+ 
+    uint32_t property_flags;
+    uint32_t valid_fd_types;
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -172,6 +172,12 @@
+ 
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
++
++#ifdef VKR_HOST_MEMORY_BRIDGE
++   physical_dev->udmabuf_dev_fd = -1;
++   vkr_android_probe_memory(physical_dev);
++   return;
++#endif
+ 
+    if (!VKR_DEBUG(NO_MEM_TYPE_SPOOF)) {
+       VkPhysicalDeviceMemoryProperties *p = &physical_dev->memory_properties;
+@@ -237,9 +243,15 @@
+    if (physical_dev->KHR_external_memory_fd) {
+       info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+       vk->GetPhysicalDeviceExternalBufferProperties(handle, &info, &props);
++      /* The export path allocates with no dedicated buffer or image, so a driver that exports
++       * opaque fds of dedicated allocations only cannot export this memory: vkGetMemoryFdKHR
++       * fails.
++       */
+       physical_dev->is_opaque_fd_export_supported =
+          (props.externalMemoryProperties.externalMemoryFeatures &
+           VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
++         !(props.externalMemoryProperties.externalMemoryFeatures &
++           VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) &&
+          (props.externalMemoryProperties.exportFromImportedHandleTypes &
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
+    }
+@@ -303,6 +315,8 @@
+          physical_dev->EXT_metal_objects = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
++      else if (!strcmp(props->extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
++         physical_dev->EXT_external_memory_host = true;
+ 
+       const uint32_t spec_ver = vkr_extension_get_spec_version(props->extensionName);
+       if (spec_ver) {
+@@ -649,6 +663,8 @@
+    vn_replace_vkGetPhysicalDeviceFormatProperties_args_handle(args);
+    vk->GetPhysicalDeviceFormatProperties(args->physicalDevice, args->format,
+                                          args->pFormatProperties);
++   if (physical_dev->memory_plan.active)
++      args->pFormatProperties->linearTilingFeatures = 0;
+ }
+ 
+ static void
+@@ -660,6 +676,11 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   if (physical_dev->memory_plan.active && args->tiling == VK_IMAGE_TILING_LINEAR) {
++      memset(args->pImageFormatProperties, 0, sizeof(*args->pImageFormatProperties));
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties(
+       args->physicalDevice, args->format, args->type, args->tiling, args->usage,
+@@ -675,6 +696,11 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   if (physical_dev->memory_plan.active &&
++       args->tiling == VK_IMAGE_TILING_LINEAR) {
++      *args->pPropertyCount = 0;
++      return;
++   }
+    vn_replace_vkGetPhysicalDeviceSparseImageFormatProperties_args_handle(args);
+    vk->GetPhysicalDeviceSparseImageFormatProperties(
+       args->physicalDevice, args->format, args->type, args->samples, args->usage,
+@@ -755,6 +781,13 @@
+    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
++   if (physical_dev->memory_plan.active) {
++      args->pFormatProperties->formatProperties.linearTilingFeatures = 0;
++      VkFormatProperties3 *extended = vkr_find_struct(args->pFormatProperties->pNext,
++                                                       VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
++      if (extended)
++         extended->linearTilingFeatures = 0;
++   }
+ }
+ 
+ static void
+@@ -766,6 +799,11 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   if (physical_dev->memory_plan.active && args->pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++      memset(&args->pImageFormatProperties->imageFormatProperties, 0, sizeof(VkImageFormatProperties));
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
+@@ -780,6 +818,11 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   if (physical_dev->memory_plan.active &&
++       args->pFormatInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++      *args->pPropertyCount = 0;
++      return;
++   }
+    vn_replace_vkGetPhysicalDeviceSparseImageFormatProperties2_args_handle(args);
+    vk->GetPhysicalDeviceSparseImageFormatProperties2(
+       args->physicalDevice, args->pFormatInfo, args->pPropertyCount, args->pProperties);
+@@ -794,9 +837,34 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   if (physical_dev->memory_plan.active &&
++       (args->pExternalBufferInfo->handleType != VKR_DMA_HANDLE ||
++        !physical_dev->EXT_external_memory_dma_buf || !physical_dev->KHR_external_memory_fd)) {
++      args->pExternalBufferProperties->externalMemoryProperties = (VkExternalMemoryProperties){ 0 };
++      return;
++   }
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
+    vk->GetPhysicalDeviceExternalBufferProperties(
+       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
++   if (physical_dev->memory_plan.active &&
++       !(args->pExternalBufferInfo->flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT))) {
++      const VkPhysicalDeviceExternalBufferInfo *query = args->pExternalBufferInfo;
++      VkExternalMemoryBufferCreateInfo requested = {
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++         .pNext = query->pNext, .handleTypes = query->handleType,
++      };
++      VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++                                   .pNext = &requested, .flags = query->flags, .usage = query->usage };
++      struct vkr_buffer_external_info scratch;
++      if (!vkr_buffer_memory_info(physical_dev, &info, &scratch).shared)
++         args->pExternalBufferProperties->externalMemoryProperties = (VkExternalMemoryProperties){ 0 };
++      else {
++         /* Only the native DMA payload can cross this guest API; host pointers
++          * name address space local to the renderer. */
++         args->pExternalBufferProperties->externalMemoryProperties.compatibleHandleTypes &= VKR_DMA_HANDLE;
++         args->pExternalBufferProperties->externalMemoryProperties.exportFromImportedHandleTypes &= VKR_DMA_HANDLE;
++      }
++   }
+ }
+ 
+ static void
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -6,7 +6,7 @@
+ #ifndef VKR_PHYSICAL_DEVICE_H
+ #define VKR_PHYSICAL_DEVICE_H
+ 
+-#include "vkr_common.h"
++#include "vkr_android_memory.h"
+ 
+ #include "vn_protocol_renderer_util.h"
+ 
+@@ -31,14 +31,17 @@
+    bool EXT_external_memory_metal;
+    bool EXT_metal_objects;
+ 
++   bool EXT_external_memory_host;
++   size_t host_alignment;
++
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    bool mem_type_spoof;
++   struct vkr_memory_plan memory_plan;
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+    void *gbm_device;
+    int udmabuf_dev_fd;
+-
+    VkQueueFamilyProperties *queue_family_properties;
+    uint32_t queue_family_property_count;
+ 
+@@ -58,7 +61,7 @@
+                                    uint32_t *mem_type_bits)
+ {
+    if (physical_dev->mem_type_spoof)
+-      *mem_type_bits = (*mem_type_bits << 1) | 1u;
++      *mem_type_bits = (*mem_type_bits << 1) | (*mem_type_bits & 1u);
+ }
+ 
+ #endif /* VKR_PHYSICAL_DEVICE_H */
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -64,6 +64,7 @@
+ #include "util/u_pointer.h"
+ #include "util/u_hash_table.h"
+ #include "drm.h"
++#include "virtgpu_drm.h"
+ 
+ #ifndef WIN32
+ #include "util/libsync.h"
+@@ -155,6 +156,7 @@
+ 
+    unsigned protocol_version;
+    unsigned capset_id;
++   bool pd2_external_memory;
+    bool context_initialized;
+ 
+    struct util_hash_table *resource_table;
+@@ -725,6 +727,7 @@
+    /* By default we support version 0 unless VCMD_PROTOCOL_VERSION is sent */
+    ctx->protocol_version = 0;
+    ctx->capset_id = 0;
++   ctx->pd2_external_memory = false;
+    ctx->context_initialized = false;
+ 
+    return ctx;
+@@ -958,6 +961,15 @@
+    resp[1] = 0;
+ 
+    switch (param) {
++#if (defined(__ANDROID__) || defined(VKR_TEST_ANDROID_MEMORY)) && defined(ENABLE_VENUS)
++   case VCMD_PARAM_PD2_EXTERNAL_MEMORY:
++      if (ctx->capset_id == VIRTGPU_DRM_CAPSET_VENUS) {
++         resp[0] = true;
++         resp[1] = 1;
++         ctx->pd2_external_memory = true;
++      }
++      break;
++#endif
+    case VCMD_PARAM_PD2_RESOURCE_IMPORT_FD:
+       resp[0] = true;
+       resp[1] = 1;
+@@ -1350,6 +1362,17 @@
+    return vtest_create_resource_internal(ctx, VCMD_RESOURCE_CREATE2, &args, shm_size);
+ }
+ 
++static int vtest_blob_error(struct vtest_context *ctx, int ret)
++{
++   if (!ctx->pd2_external_memory)
++      return ret;
++   uint32_t reply[VTEST_HDR_SIZE + 1] = {
++      [VTEST_CMD_LEN] = 1, [VTEST_CMD_ID] = VCMD_RESOURCE_CREATE_BLOB, [VTEST_CMD_DATA_START] = 0,
++   };
++   ret = vtest_block_write(ctx->out_fd, reply, sizeof(reply));
++   return ret < 0 ? ret : 0;
++}
++
+ int vtest_resource_create_blob(UNUSED uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();
+@@ -1375,7 +1398,7 @@
+ 
+    res = vtest_new_resource(0);
+    if (!res)
+-      return -ENOMEM;
++      return vtest_blob_error(ctx, -ENOMEM);
+ 
+    args.res_handle = res->res_id;
+    args.ctx_id = ctx->ctx_id;
+@@ -1386,7 +1409,7 @@
+       fd = vtest_create_resource_setup_shm(res, args.size);
+       if (fd < 0) {
+          vtest_unref_resource(res);
+-         return -ENOMEM;
++         return vtest_blob_error(ctx, -ENOMEM);
+       }
+ 
+       args.iovecs = &res->iov;
+@@ -1405,7 +1428,7 @@
+       if (fd >= 0)
+          close(fd);
+       vtest_unref_resource(res);
+-      return report_failed_call("virgl_renderer_resource_create_blob", ret);
++      return vtest_blob_error(ctx, report_failed_call("virgl_renderer_resource_create_blob", ret));
+    }
+ 
+    /* export blob */
+@@ -1414,13 +1437,13 @@
+       ret = virgl_renderer_resource_export_blob(res->res_id, &fd_type, &fd);
+       if (ret) {
+          vtest_unref_resource(res);
+-         return report_failed_call("virgl_renderer_resource_export_blob", ret);
++         return vtest_blob_error(ctx, report_failed_call("virgl_renderer_resource_export_blob", ret));
+       }
+       if (fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF &&
+           fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
+          close(fd);
+          vtest_unref_resource(res);
+-         return report_failed_call("virgl_renderer_resource_export_blob", -EINVAL);
++         return vtest_blob_error(ctx, report_failed_call("virgl_renderer_resource_export_blob", -EINVAL));
+       }
+    }
+ 
+@@ -1470,9 +1493,24 @@
+    return 0;
+ }
+ 
++static bool vtest_memory_protocol_ready(const struct vtest_context *ctx)
++{
++#if (defined(__ANDROID__) || defined(VKR_TEST_ANDROID_MEMORY)) && defined(ENABLE_VENUS)
++   if (ctx->capset_id == VIRTGPU_DRM_CAPSET_VENUS && !ctx->pd2_external_memory) {
++      fprintf(stderr, "vtest: Venus guest does not support the Android external-memory protocol\n");
++      return false;
++   }
++#else
++   (void)ctx;
++#endif
++   return true;
++}
++
+ int vtest_submit_cmd(uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();
++   if (!vtest_memory_protocol_ready(ctx))
++      return -EPROTO;
+    uint32_t *cbuf;
+    int ret;
+ 
+@@ -2223,17 +2261,6 @@
+ 
+    return ret;
+ }
+-
+-// HACK
+-#define VIRTGPU_EXECBUF_SYNCOBJ_RESET		0x01
+-#define VIRTGPU_EXECBUF_SYNCOBJ_FLAGS ( \
+-		VIRTGPU_EXECBUF_SYNCOBJ_RESET | \
+-		0)
+-struct drm_virtgpu_execbuffer_syncobj {
+-	__u32 handle;
+-	__u32 flags;
+-	__u64 point;
+-};
+ 
+ static int vtest_submit_cmd2_batch(struct vtest_context *ctx,
+                                    const struct vcmd_submit_cmd2_batch *batch,
+@@ -2416,6 +2443,8 @@
+ int vtest_submit_cmd2(uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();
++   if (!vtest_memory_protocol_ready(ctx))
++      return -EPROTO;
+    uint32_t *submit_cmd2_buf;
+    uint32_t batch_count;
+    uint32_t i;
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -165,6 +165,7 @@
+    VCMD_PARAM_HAS_TIMELINE_SYNCOBJ = 2,
+    /* PD2 Launcher: the server has VCMD_PD2_RESOURCE_IMPORT_FD */
+    VCMD_PARAM_PD2_RESOURCE_IMPORT_FD = 64,
++   VCMD_PARAM_PD2_EXTERNAL_MEMORY = 66,
+ };
+ #define VCMD_GET_PARAM_SIZE 1
+ #define VCMD_GET_PARAM_PARAM 0

@@ -1,8 +1,8 @@
 # Temurin 21 and the pinned Android SDK packages on a GitHub-hosted runner, for the jobs that run
-# Gradle or the NDK on the runner itself (PD2_GRADLE_ON_HOST=1 ./build.sh, devdriver/build.sh): the
-# runner's own SDK ($ANDROID_HOME) with the packages of containers/Containerfile and
-# app/build.gradle.kts, which sdkmanager installs and checks against Google's checksums. The local
-# build takes them from the build image (containers/Containerfile) instead.
+# Gradle or the NDK on the runner itself (PD2_GRADLE_ON_HOST=1 android/build.sh, android/devdriver/build.sh): the
+# runner's own SDK ($ANDROID_HOME) with the packages of android/containers/Containerfile and
+# android/app/build.gradle.kts, which sdkmanager installs and checks against Google's checksums. The local
+# build takes them from the build image (android/containers/Containerfile) instead.
 name: Android SDK
 description: Temurin 21.0.12.1+1 and the pinned Android SDK packages
 inputs:
@@ -12,7 +12,7 @@ inputs:
 runs:
   using: composite
   steps:
-    # Temurin 21.0.12.1+1, the JDK of containers/Containerfile, by its exact version: setup-java
+    # Temurin 21.0.12.1+1, the JDK of android/containers/Containerfile, by its exact version: setup-java
     # turns it into 21.0.12+1.1 (normalizeJavaVersionToSemver) and matches that exactly against the
     # release's version_data (major.minor.security+patch.build); Adoptium's own semver for it,
     # 21.0.12+101.0.LTS, would not match an exact request.

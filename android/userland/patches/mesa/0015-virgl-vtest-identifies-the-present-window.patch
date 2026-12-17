@@ -1,0 +1,309 @@
+Subject: [PATCH] virgl/vtest: identify the presented X window at its drawable
+
+--- a/src/gallium/include/frontend/sw_winsys.h
++++ b/src/gallium/include/frontend/sw_winsys.h
+@@ -123,6 +123,10 @@ struct sw_winsys
+    (*displaytarget_unmap)( struct sw_winsys *ws,
+                            struct sw_displaytarget *dt );
+ 
++   /* The drawable passed to displaytarget_display, when it is an X window.
++    * Other winsyses may leave this NULL. A pixmap has no present window. */
++   uint32_t (*get_x11_window)(void *drawable);
++
+    /**
+     * @sa pipe_screen:flush_frontbuffer.
+     *
+--- a/src/gallium/include/frontend/drisw_api.h
++++ b/src/gallium/include/frontend/drisw_api.h
+@@ -12,6 +12,7 @@ struct dri_drawable;
+  */
+ struct drisw_loader_funcs
+ {
++   uint32_t (*get_x11_window)(void *drawable);
+    void (*get_image) (struct dri_drawable *dri_drawable,
+                       int x, int y, unsigned width, unsigned height, unsigned stride,
+                       void *data);
+--- a/src/gallium/winsys/sw/dri/dri_sw_winsys.c
++++ b/src/gallium/winsys/sw/dri/dri_sw_winsys.c
+@@ -425,6 +425,8 @@ dri_create_sw_winsys(const struct drisw_
+    ws->base.displaytarget_map = dri_sw_displaytarget_map;
+    ws->base.displaytarget_unmap = dri_sw_displaytarget_unmap;
+ 
++   /* pipe_loader_vk_probe_dri creates this winsys without a DRI loader. */
++   ws->base.get_x11_window = lf ? lf->get_x11_window : NULL;
+    ws->base.displaytarget_display = dri_sw_displaytarget_display;
+ 
+    return &ws->base;
+--- a/src/gallium/frontends/dri/dri_drawable.h
++++ b/src/gallium/frontends/dri/dri_drawable.h
+@@ -212,6 +212,7 @@ drisw_flush_swapbuffers(struct dri_conte
+ static inline void
+ drisw_init_drawable(struct dri_drawable *drawable, bool isPixmap, int alphaBits)
+ {
++   drawable->is_window = !isPixmap;
+ }
+ static inline void
+ drisw_destroy_drawable(struct dri_drawable *drawable)
+--- a/src/gallium/frontends/dri/drisw.c
++++ b/src/gallium/frontends/dri/drisw.c
+@@ -44,6 +44,9 @@
+ #include "dri_query_renderer.h"
+ 
+ #include "util/libsync.h"
++#ifdef VK_USE_PLATFORM_XCB_KHR
++#include <vulkan/vulkan_xcb.h>
++#endif
+ 
+ #ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
+@@ -480,13 +483,33 @@ drisw_update_tex_buffer(struct dri_drawa
+  * Backend function for init_screen.
+  */
+ 
++/* The DRI loader owns loaderPrivate and already describes its native surface.
++ * Other platforms and non-window drawables keep using displaytarget_display. */
++static uint32_t
++drisw_get_x11_window(void *handle)
++{
++#ifdef VK_USE_PLATFORM_XCB_KHR
++   struct dri_drawable *drawable = handle;
++   if (drawable && drawable->is_window && drawable->screen->loader.kopper &&
++       drawable->screen->loader.kopper->SetSurfaceCreateInfo) {
++      struct kopper_loader_info info = {0};
++      drawable->screen->loader.kopper->SetSurfaceCreateInfo(drawable->loaderPrivate, &info);
++      if (info.bos.sType == VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
++         return ((const VkXcbSurfaceCreateInfoKHR *)&info.bos)->window;
++   }
++#endif
++   return 0;
++}
++
+ static const struct drisw_loader_funcs drisw_lf = {
++   .get_x11_window = drisw_get_x11_window,
+    .get_image = drisw_get_image,
+    .put_image = drisw_put_image,
+    .put_image2 = drisw_put_image2
+ };
+ 
+ static const struct drisw_loader_funcs drisw_shm_lf = {
++   .get_x11_window = drisw_get_x11_window,
+    .get_image = drisw_get_image,
+    .put_image = drisw_put_image,
+    .put_image2 = drisw_put_image2,
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -597,7 +597,6 @@ driswCreateDrawable(struct glx_screen *b
+    }
+ 
+    pdp->swapInterval = dri_get_initial_swap_interval(psc->base.frontend_screen);
+-   pdp->pd2_to_name = (type & GLX_WINDOW_BIT) != 0;
+    /* Create a new drawable */
+    pdp->base.dri_drawable = dri_create_drawable(psc->base.frontend_screen, config->driConfig, !(type & GLX_WINDOW_BIT), pdp);
+    if (psc->kopper)
+@@ -702,45 +701,6 @@ drisw_present_clock(int swap_interval)
+ #endif
+ }
+ 
+-/* The VirGL route's direct present (patch 0012: the vtest server copies the
+- * frames into the app's buffers): at its first swap, a window names itself
+- * in its root window's _PD2_PRESENT_WINDOW property (one WINDOW), from which
+- * x-input-relay tells the app where it is on the X screen and whether
+- * anything else shows there, as a swapchain of the Vulkan direct present
+- * does (patch 0004). Only when PD2_PRESENT_SOCKET names the app's socket
+- * and GALLIUM_DRIVER is virpipe (the VirGL route), so that no other
+- * software-drawn window takes the name from a Vulkan direct present. A
+- * newer window names itself; the property is never removed. */
+-static void
+-drisw_present_name_window(struct drisw_drawable *pdp)
+-{
+-   static const char name[] = "_PD2_PRESENT_WINDOW";
+-   if (!pdp->pd2_to_name)
+-      return;
+-   pdp->pd2_to_name = false;
+-   const char *path = getenv("PD2_PRESENT_SOCKET");
+-   const char *driver = getenv("GALLIUM_DRIVER");
+-   if (path == NULL || path[0] == '\0' || driver == NULL || strcmp(driver, "virpipe") != 0)
+-      return;
+-   xcb_connection_t *conn = XGetXCBConnection(pdp->base.psc->dpy);
+-   xcb_window_t window = (xcb_window_t) pdp->base.xDrawable;
+-   xcb_intern_atom_cookie_t atom_cookie = xcb_intern_atom(conn, 0, strlen(name), name);
+-   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(conn, window);
+-   xcb_generic_error_t *error = NULL;
+-   xcb_intern_atom_reply_t *atom = xcb_intern_atom_reply(conn, atom_cookie, &error);
+-   free(error);
+-   error = NULL;
+-   xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(conn, geom_cookie, &error);
+-   free(error);
+-   if (atom != NULL && geom != NULL) {
+-      /* Checked: an error stays here, never reaching the game's own error handler. */
+-      free(xcb_request_check(conn, xcb_change_property_checked(conn, XCB_PROP_MODE_REPLACE, geom->root, atom->atom,
+-                                                               XCB_ATOM_WINDOW, 32, 1, &window)));
+-   }
+-   free(atom);
+-   free(geom);
+-}
+-
+ static void
+ drisw_present_counted(Display *dpy)
+ {
+@@ -753,12 +713,6 @@ drisw_present_counted(Display *dpy)
+ }
+ #else
+ static void
+-drisw_present_name_window(struct drisw_drawable *pdp)
+-{
+-   (void) pdp;
+-}
+-
+-static void
+ drisw_present_counted(Display *dpy)
+ {
+    (void) dpy;
+@@ -789,7 +743,6 @@ driswSwapBuffers(__GLXDRIdrawable * pdra
+       CALL_Flush(GET_DISPATCH(), ());
+    }
+ 
+-   drisw_present_name_window((struct drisw_drawable *) pdraw);
+    drisw_present_clock(((struct drisw_drawable *) pdraw)->swapInterval);
+    driSwapBuffers(pdraw->dri_drawable, 0, NULL);
+    drisw_present_counted(pdraw->psc->dpy);
+--- a/src/glx/drisw_priv.h
++++ b/src/glx/drisw_priv.h
+@@ -50,8 +50,6 @@ struct drisw_drawable
+    XShmSegmentInfo shminfo;
+    int xDepth;
+    int swapInterval;
+-   /* PD2 Launcher: a window, not yet named in _PD2_PRESENT_WINDOW (drisw_glx.c). */
+-   bool pd2_to_name;
+ 
+    /* kopper: Present ConfigureNotify tracking */
+    struct xcb_special_event *resize_se;
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h
+@@ -34,17 +34,16 @@
+ #include "vtest/vtest_protocol.h"
+ #include "virgl_resource_cache.h"
+ 
+-/* PD2 Launcher: the server copies a front buffer into the app's buffers (its
+- * patch virglrenderer-gl/0003). GET_PARAM VCMD_PARAM_PD2_APP_PRESENT says
+- * whether it can (an older server answers "not valid"); VCMD_PD2_APP_PRESENT
+- * takes the resource and flags, and the answer is one word. 64 is the Venus
+- * server's VCMD_PD2_RESOURCE_IMPORT_FD (mesa-sysdrv/0004). */
+-#define VCMD_PARAM_PD2_APP_PRESENT 65
+-#define VCMD_PD2_APP_PRESENT 65
+-#define VCMD_PD2_APP_PRESENT_SIZE 2
++/* The original command 65 had no X window. Negotiate a separate command
++ * so mismatched builds agree to copy through X. */
++#define VCMD_PARAM_PD2_APP_PRESENT 67
++#define VCMD_PD2_APP_PRESENT 67
++#define VCMD_PD2_APP_PRESENT_SIZE 3
+ #define VCMD_PD2_APP_PRESENT_RES_HANDLE 0
+-#define VCMD_PD2_APP_PRESENT_FLAGS 1
++#define VCMD_PD2_APP_PRESENT_WINDOW 1
++#define VCMD_PD2_APP_PRESENT_FLAGS 2
+ #define VCMD_PD2_APP_PRESENT_WANTED (1u << 0) /* the app shows its buffers now, not the X screen */
++#define VCMD_PD2_APP_PRESENT_WITHDRAW (1u << 1) /* drawable needs its X pixels */
+ #define VCMD_PD2_APP_PRESENT_SHOWN 0 /* the frame went to the app */
+ #define VCMD_PD2_APP_PRESENT_COPY 1  /* not this frame: the X screen */
+ #define VCMD_PD2_APP_PRESENT_OFF 2   /* never again: the X screen for every frame */
+@@ -67,9 +66,7 @@ struct virgl_vtest_winsys {
+    int32_t blob_id;
+    unsigned protocol_version;
+ 
+-   /* PD2 Launcher: the server copies front buffers into the app's buffers
+-    * (VCMD_PD2_APP_PRESENT); the present counter's page, whose word at byte
+-    * 192 says whether the app shows them now, or NULL. */
++   /* Direct output is negotiated once. The page identifies eligible X windows. */
+    bool app_present;
+    bool app_present_shown;
+    const uint32_t *app_present_page;
+@@ -175,7 +172,7 @@ int virgl_vtest_recv_transfer_get_data(s
+ 
+ bool virgl_vtest_has_app_present(struct virgl_vtest_winsys *vws);
+ uint32_t virgl_vtest_send_app_present(struct virgl_vtest_winsys *vws,
+-                                      uint32_t handle, uint32_t flags);
++                                      uint32_t handle, uint32_t window, uint32_t flags);
+ 
+ int virgl_vtest_busy_wait(struct virgl_vtest_winsys *vws, int handle,
+                           int flags);
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c
+@@ -571,7 +571,7 @@ bool virgl_vtest_has_app_present(struct
+ /* PD2 Launcher: the server copies front buffer [handle] into the app's
+  * buffers; its answer, VCMD_PD2_APP_PRESENT_SHOWN, _COPY or _OFF. */
+ uint32_t virgl_vtest_send_app_present(struct virgl_vtest_winsys *vws,
+-                                      uint32_t handle, uint32_t flags)
++                                      uint32_t handle, uint32_t window, uint32_t flags)
+ {
+    uint32_t vtest_hdr[VTEST_HDR_SIZE];
+    uint32_t cmd[VCMD_PD2_APP_PRESENT_SIZE];
+@@ -581,6 +581,7 @@ uint32_t virgl_vtest_send_app_present(st
+    vtest_hdr[VTEST_CMD_LEN] = VCMD_PD2_APP_PRESENT_SIZE;
+    vtest_hdr[VTEST_CMD_ID] = VCMD_PD2_APP_PRESENT;
+    cmd[VCMD_PD2_APP_PRESENT_RES_HANDLE] = handle;
++   cmd[VCMD_PD2_APP_PRESENT_WINDOW] = window;
+    cmd[VCMD_PD2_APP_PRESENT_FLAGS] = flags;
+    virgl_block_write(vws->sock_fd, &vtest_hdr, sizeof(vtest_hdr));
+    virgl_block_write(vws->sock_fd, &cmd, sizeof(cmd));
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c
+@@ -29,6 +29,7 @@
+ #include "util/os_time.h"
+ #include "frontend/sw_winsys.h"
+ #ifdef __linux__
++#include "pd2_present.h"
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <sys/mman.h>
+@@ -688,18 +689,8 @@ static void virgl_fence_reference(struct
+ }
+ 
+ #ifdef __linux__
+-/* PD2 Launcher: the VirGL route's frames stay on the GPU. When
+- * PD2_PRESENT_SOCKET names the app's socket (the app's direct present, Mesa
+- * patch 0004's) and the server can (VCMD_PARAM_PD2_APP_PRESENT), a front
+- * buffer flush asks the server to copy the frame on the GPU into one of the
+- * app's buffers and give it to the app with a fence
+- * (VCMD_PD2_APP_PRESENT), instead of reading it back and putting it on the X
+- * screen. The word at byte 192 of PD2_PRESENT_COUNTER's page says whether
+- * the app shows its buffers now; a frame it does not want, one the server
+- * does not copy (_COPY) and every frame after _OFF go to the X screen as
+- * before. */
++/* The present server observes X windows registered by the renderer. */
+ #define VTEST_APP_PRESENT_PAGE 4096
+-#define VTEST_APP_PRESENT_WANTED_WORD (192 / sizeof(uint32_t))
+ 
+ static void
+ virgl_vtest_app_present_open(struct virgl_vtest_winsys *vtws)
+@@ -729,11 +720,17 @@ virgl_vtest_app_present_open(struct virg
+ 
+ /* Whether the frame went to the app (else it goes to the X screen). */
+ static bool
+-virgl_vtest_app_present(struct virgl_vtest_winsys *vtws, struct virgl_hw_res *res)
++virgl_vtest_app_present(struct virgl_vtest_winsys *vtws, struct virgl_hw_res *res, void *drawable, bool whole)
+ {
+-   uint32_t wanted = __atomic_load_n(&vtws->app_present_page[VTEST_APP_PRESENT_WANTED_WORD], __ATOMIC_ACQUIRE);
+-   uint32_t answer = virgl_vtest_send_app_present(vtws, res->res_handle,
+-                                                  wanted ? VCMD_PD2_APP_PRESENT_WANTED : 0);
++   uint32_t window = vtws->sws->get_x11_window ? vtws->sws->get_x11_window(drawable) : 0;
++   if (!window)
++      return false;
++   uint32_t flags = VCMD_PD2_APP_PRESENT_WITHDRAW;
++   if (whole) {
++      bool wanted = pd2_present_window_wanted(vtws->app_present_page, window, res->width, res->height);
++      flags = wanted ? VCMD_PD2_APP_PRESENT_WANTED : 0;
++   }
++   uint32_t answer = virgl_vtest_send_app_present(vtws, res->res_handle, window, flags);
+    if (answer == VCMD_PD2_APP_PRESENT_SHOWN) {
+       if (!vtws->app_present_shown)
+          fprintf(stderr, "MESA: virgl direct present: %ux%u into the app's buffers\n", res->width, res->height);
+@@ -762,7 +759,8 @@ static void virgl_vtest_flush_frontbuffe
+       return;
+ 
+ #ifdef __linux__
+-   if (vtws->app_present && !sub_box && level == 0 && layer == 0 && virgl_vtest_app_present(vtws, res))
++   if (vtws->app_present && virgl_vtest_app_present(vtws, res, winsys_drawable_handle,
++                                                   !sub_box && level == 0 && layer == 0))
+       return;
+ #endif
+ 
